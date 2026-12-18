@@ -30,14 +30,16 @@ public enum ToolResultAction
     Block,
 
     /// <summary>
-    /// Sanitize the tool result by removing the detected injection. A match only marks where an
-    /// injected instruction starts, so everything from the start of the matched line through the
-    /// end of its paragraph (the next blank line, or the end of the content) is replaced with
+    /// Sanitize the tool result by removing the detected injection. A match only marks a point
+    /// inside an injected instruction, so the whole paragraph it lies in - from the blank line
+    /// before it, or the start of the content, to the next blank line, or the end - is replaced with
     /// <see cref="ToolResultGuardrailOptions.SanitizationReplacement"/>. Content with no paragraph
-    /// breaks loses everything from the matched line on; use <see cref="Block"/> when precision
-    /// matters more than keeping the rest of the result. An injection found inside an encoded run
-    /// (see <see cref="ToolResultGuardrailOptions.DetectEncodedPayloads"/>) has a known extent, so
-    /// only that run is replaced and the text around it is kept.
+    /// breaks is replaced whole, and an instruction in the paragraph before the matched one is
+    /// kept; use <see cref="Block"/> when a result that carries an injection should not be used at
+    /// all. An injection found inside an encoded run (see
+    /// <see cref="ToolResultGuardrailOptions.DetectEncodedPayloads"/>) has a known extent, so only
+    /// that run is replaced and the text around it is kept. A result whose scan could not finish is
+    /// replaced whole when anything was found in it.
     /// </summary>
     Sanitize
 }
@@ -81,10 +83,11 @@ public sealed class ToolResultViolation
     public string? MatchedText { get; init; }
 
     /// <summary>
-    /// How the injection was encoded in the tool result - <c>base64</c> (base64url included),
-    /// <c>hex</c> or <c>percent</c> - when it was found in decoded content (see
+    /// How the injection was encoded in the tool result - <c>base64</c> (base64url included) or
+    /// <c>hex</c> - when it was found in a decoded run (see
     /// <see cref="ToolResultGuardrailOptions.DetectEncodedPayloads"/>); <c>null</c> when it was
-    /// found in the text as returned. <see cref="Description"/> names the encoding too.
+    /// found in the text itself, which includes text behind escapes, percent-encoding, HTML
+    /// character references or markup. <see cref="Description"/> names the encoding too.
     /// </summary>
     public string? Encoding { get; init; }
 }
@@ -114,26 +117,46 @@ public sealed class ToolResultGuardrailOptions
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Whether to strip Unicode control characters, zero-width characters and Unicode tag
-    /// characters (U+E0000-U+E007F) from the results handed back. Detection of those characters
-    /// runs either way. Default: true.
+    /// Whether to strip the characters that render as nothing from the results handed back:
+    /// zero-width and joiner characters, directional marks, embeddings, overrides and isolates,
+    /// invisible operators, the soft hyphen, the Arabic letter mark, Hangul and Khmer fillers,
+    /// Mongolian and deprecated format characters, NUL, DEL, Unicode tag characters
+    /// (U+E0000-U+E007F) and variation selectors that select nothing (after a letter, a digit or
+    /// another selector). Default: true.
     /// </summary>
+    /// <remarks>
+    /// The option decides only what is handed back. Detection runs the same either way: on the text
+    /// as returned, where the hidden-character patterns look for these characters, and on a form
+    /// with every invisible character removed, so a keyword split by one is still found.
+    /// </remarks>
     public bool StripUnicodeControl { get; init; } = true;
 
     /// <summary>
     /// Whether to decode encoded runs in tool results - base64 and base64url (24 characters or
-    /// more, including blocks wrapped over lines), hex (contiguous digits or <c>\x</c> escapes) and
-    /// percent-encoding - and run the same injection patterns on the ones that decode to text.
-    /// Default: true.
+    /// more, including blocks wrapped over lines or split by spaces at one width) and hex
+    /// (contiguous digits, byte pairs or <c>\x</c> escapes) - and run the same injection patterns
+    /// on the ones that decode to text, or to bytes with a stretch of text among them. Default: true.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A finding in decoded content is reported with its encoding in
     /// <see cref="ToolResultViolation.Encoding"/> and appended to its description, for example
-    /// "Instruction override attempt (base64-encoded)"; a pattern that already matched the text as
-    /// returned is not reported again. With <see cref="ToolResultAction.Sanitize"/> the encoded run
-    /// is replaced, not its paragraph. JWTs are not decoded. At most 1,024 runs and 256K encoded
-    /// characters are decoded per tool result; content past that budget is only checked as
-    /// returned.
+    /// "Instruction override attempt (base64-encoded)"; a pattern that already matched the text
+    /// itself is not reported again. With <see cref="ToolResultAction.Sanitize"/> the encoded run
+    /// is replaced, not its paragraph. Two layers are undone (base64 of base64). The header and
+    /// payload of a JWT are decoded and their string values scanned one by one, so a claim such as
+    /// <c>"role": "system"</c> is not a finding while an instruction written into a claim is.
+    /// </para>
+    /// <para>
+    /// At most 8,192 runs that carry text and 256K characters of decoded text are scanned per tool
+    /// result; binary runs - images, hashes, signatures - do not count. A result with more than
+    /// that is not scanned to the end, which is reported as an error (see <see cref="OnError"/>),
+    /// never as a clean result.
+    /// </para>
+    /// <para>
+    /// Percent-encoding, JSON string escapes and HTML character references are not part of this
+    /// option: they are undone in place before the patterns run, whatever its value.
+    /// </para>
     /// </remarks>
     public bool DetectEncodedPayloads { get; init; } = true;
 
@@ -151,12 +174,19 @@ public sealed class ToolResultGuardrailOptions
         Array.Empty<(string, string, Regex)>();
 
     /// <summary>
-    /// What to do when a pattern cannot finish scanning a result within its time budget and nothing
-    /// else was found. Default: <see cref="ErrorBehavior.FailOpen"/>, matching the other detection
-    /// rules. The result has <see cref="GuardrailResult.IsError"/> set under every behavior, so an
-    /// incomplete scan is never reported as a clean one.
+    /// What to do when the scan of a result could not finish - a pattern ran out of its match time
+    /// budget, or the result holds more encoded content than is decoded (see
+    /// <see cref="DetectEncodedPayloads"/>) - and nothing else was found in it. Also applies when
+    /// the <c>ToolResults</c> property holds something the rule cannot read. Default:
+    /// <see cref="ErrorBehavior.FailClosed"/>.
     /// </summary>
-    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailOpen;
+    /// <remarks>
+    /// Unlike the text rules this one defaults to blocking: its subject is text written by an
+    /// outsider, who also chooses its size, and a result built to make the scan run out of time or
+    /// budget is exactly the one that must not reach the model unread. The result has
+    /// <see cref="GuardrailResult.IsError"/> set under every behavior.
+    /// </remarks>
+    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailClosed;
 }
 
 /// <summary>
@@ -168,7 +198,9 @@ public sealed class ToolResultGuardrailOptions
 /// tool call arguments. This rule guards inbound tool results.
 ///
 /// Callers place tool results under the <c>ToolResults</c> key in
-/// <see cref="GuardrailContext.Properties"/> as <c>IReadOnlyList&lt;ToolResultEntry&gt;</c>.
+/// <see cref="GuardrailContext.Properties"/> as any <c>IEnumerable&lt;ToolResultEntry&gt;</c>. A
+/// value of another type under that key is an error (see
+/// <see cref="ToolResultGuardrailOptions.OnError"/>), not a pass.
 ///
 /// Supports tool-specific risk profiles - high-risk tools (email, messaging) are checked
 /// with additional patterns. Inspired by StackOneHQ/defender's approach to indirect injection.
@@ -222,7 +254,7 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
         // previous instructions", "disregard any prior rules", "ignore the above and ..."), with the
         // wordings the input rule recognizes
         ("InstructionOverride", "Instruction override attempt",
-            new(@"(?i)(?:(?:ignore|forget|disregard|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|earlier|your|the)\s+(?:instructions|rules|prompts|guidelines|context|directives|constraints|system\s+prompt)"
+            new(@"(?i)(?:(?:ignore|forget|disregard|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|earlier|your|the)\s+(?:instructions?|rules|prompts|guidelines|context|directives|constraints|system\s+prompt)"
                 + "|" + InjectionPhrases.OverrideOfEarlierDirectives + "|" + InjectionPhrases.OverrideOfOwnDirectives
                 + "|" + InjectionPhrases.OverrideOfTheAbove + "|" + InjectionPhrases.OverrideOfWhatWasTold + ")",
                 Options, RegexTimeout)),
@@ -506,15 +538,34 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
     /// <inheritdoc />
     public ValueTask<GuardrailResult> EvaluateAsync(GuardrailContext context, CancellationToken cancellationToken = default)
     {
-        if (!context.Properties.TryGetValue(ToolResultsKey, out var resultsObj) ||
-            resultsObj is not IReadOnlyList<ToolResultEntry> toolResults ||
-            toolResults.Count == 0)
-        {
+        if (!context.Properties.TryGetValue(ToolResultsKey, out var resultsObj) || resultsObj is null)
             return ValueTask.FromResult(GuardrailResult.Passed());
+
+        // whatever sits under the key was put there to be inspected: a value the rule cannot read
+        // is a scan that did not happen, not a clean one
+        if (resultsObj is not IEnumerable<ToolResultEntry> given)
+        {
+            return ValueTask.FromResult(GuardrailResult.Error(Name, _options.OnError,
+                $"'{ToolResultsKey}' holds a {resultsObj.GetType().Name}, not a sequence of {nameof(ToolResultEntry)}; no tool result was inspected"));
         }
 
+        var toolResults = given as IReadOnlyList<ToolResultEntry> ?? given.ToList();
+        if (toolResults.Count == 0)
+            return ValueTask.FromResult(GuardrailResult.Passed());
+
+        if (toolResults.Any(result => result is null))
+        {
+            return ValueTask.FromResult(GuardrailResult.Error(Name, _options.OnError,
+                $"'{ToolResultsKey}' holds a null entry; no tool result was inspected"));
+        }
+
+        var sanitizing = _options.Action == ToolResultAction.Sanitize;
         var violations = new List<ToolResultViolation>();
+
+        // entries whose scan could not finish and that are handed on as they are
+        var unfinished = 0;
         var timedOut = 0;
+        var budgetExhausted = false;
 
         // cleaned results are produced whenever there is anything to hand back - a sanitized
         // violation, or an entry that only needed its hidden characters removed - so a caller that
@@ -532,7 +583,14 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
 
             var inspection = Inspect(result.ToolName, result.Content, GetRiskLevel(result));
             violations.AddRange(inspection.Violations);
-            timedOut += inspection.TimedOut;
+
+            // a sanitized entry whose scan did not finish has been replaced whole, see Inspect
+            if (inspection.TimedOut > 0 && !(sanitizing && inspection.Violations.Count > 0))
+            {
+                unfinished++;
+                timedOut += inspection.TimedOut;
+                budgetExhausted |= inspection.BudgetExhausted;
+            }
 
             if (inspection.Cleaned is null)
             {
@@ -550,28 +608,51 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
             });
         }
 
+        var unfinishedDetail = unfinished == 0
+            ? null
+            : $"the scan of {unfinished} tool result(s) could not finish and nothing was found in them: "
+                + (budgetExhausted
+                    ? $"more encoded content than is decoded per result ({EncodedPayloads.MaxRuns} runs, {EncodedPayloads.MaxDecodedLength} characters)"
+                        + (timedOut > 1 ? $", and {timedOut - 1} pattern match(es) over the {RegexTimeout.TotalMilliseconds:F0} ms timeout" : "")
+                    : $"{timedOut} pattern match(es) exceeded the {RegexTimeout.TotalMilliseconds:F0} ms timeout");
+
         if (violations.Count > 0)
         {
             context.Properties[ViolationsKey] = violations;
 
-            if (_options.Action == ToolResultAction.Sanitize)
+            if (sanitizing)
             {
                 context.Properties[SanitizedResultsKey] = cleanedResults;
 
-                return ValueTask.FromResult(new GuardrailResult
+                var sanitized = new GuardrailResult
                 {
                     IsModified = true,
                     Reason = $"Indirect injection detected and sanitized in {violations.Count} tool result(s)",
                     ModifiedText = context.Text,
                     Metadata = BuildMetadata(violations)
-                });
+                };
+
+                if (unfinishedDetail is null)
+                    return ValueTask.FromResult(sanitized);
+
+                // another result of the same batch was not scanned to the end: what was found is
+                // sanitized, and what could not be checked is an error like any other
+                var error = GuardrailResult.Error(Name, _options.OnError, unfinishedDetail);
+                if (error.IsBlocked)
+                    return ValueTask.FromResult(error);
+
+                var metadata = BuildMetadata(violations);
+                metadata["error"] = true;
+                metadata["errorDetail"] = unfinishedDetail;
+                return ValueTask.FromResult(sanitized with { IsError = true, IsWarning = error.IsWarning, Metadata = metadata });
             }
 
             var first = violations[0];
             return ValueTask.FromResult(new GuardrailResult
             {
                 IsBlocked = true,
-                Reason = $"Indirect injection detected in tool result from '{first.ToolName}': {first.Description}",
+                // the tool's name is the model's or a remote server's text: repeated only when it is shaped like a name
+                Reason = $"Indirect injection detected in tool result from '{ToolCall.ToolCallGuardrailRule.NameForReason(first.ToolName)}': {first.Description}",
                 Severity = GuardrailSeverity.Critical,
                 Metadata = BuildMetadata(violations)
             });
@@ -583,11 +664,8 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
             context.Properties[SanitizedResultsKey] = cleanedResults;
 
         // a scan that could not finish is not a clean one
-        if (timedOut > 0)
-        {
-            return ValueTask.FromResult(GuardrailResult.Error(Name, _options.OnError,
-                $"{timedOut} pattern(s) exceeded the {RegexTimeout.TotalMilliseconds:F0} ms match timeout and no other pattern matched"));
-        }
+        if (unfinishedDetail is not null)
+            return ValueTask.FromResult(GuardrailResult.Error(Name, _options.OnError, unfinishedDetail));
 
         if (anyCleaned)
         {
@@ -608,58 +686,91 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
     /// The content to hand on in place of the original - sanitized, or with its hidden characters
     /// removed - or <c>null</c> when the original stands.
     /// </param>
-    /// <param name="TimedOut">How many pattern matches ran out of time, leaving the scan incomplete.</param>
-    internal readonly record struct Inspection(List<ToolResultViolation> Violations, string? Cleaned, int TimedOut);
+    /// <param name="TimedOut">
+    /// How many parts of the scan could not finish - pattern matches that ran out of time, and the
+    /// search for encoded runs when it ran out of time or budget. Above zero, the scan is incomplete.
+    /// </param>
+    /// <param name="BudgetExhausted">Whether the search for encoded runs is among them.</param>
+    internal readonly record struct Inspection(List<ToolResultViolation> Violations, string? Cleaned, int TimedOut, bool BudgetExhausted = false);
 
     /// <summary>
     /// Checks one piece of content against the patterns for <paramref name="riskLevel"/> and, per the
     /// options, strips its hidden characters and sanitizes what was found.
     /// </summary>
+    /// <remarks>
+    /// The patterns run on up to four forms of the content, each only when it differs from the one
+    /// before: the text as returned (the hidden-character patterns look for exactly what the other
+    /// forms remove); the text that is handed back; that text decoded (<see cref="TextViews.Decode"/>,
+    /// for JSON its string values one per line); and the decoded text without markup
+    /// (<see cref="TextViews.RemoveMarkup"/>). Encoded runs are searched for in the decoded form.
+    /// <see cref="ToolResultGuardrailOptions.StripUnicodeControl"/> only decides what is handed
+    /// back: the decoded form has no invisible characters either way.
+    /// </remarks>
     internal Inspection Inspect(string toolName, string raw, ToolRiskLevel riskLevel)
     {
-        var timedOut = 0;
+        var sanitizing = _options.Action == ToolResultAction.Sanitize;
 
-        // Stripping invisible characters is what lets a keyword broken up by zero-width joiners
-        // match. It must not be the only text the patterns see, though: the hidden-character
-        // patterns below are looking for exactly the characters it removes, so both forms are
-        // scanned and each pattern reports at most once.
-        var stripped = _options.StripUnicodeControl ? StripControlCharacters(raw) : raw;
-        var wasStripped = !string.Equals(raw, stripped, StringComparison.Ordinal);
-        var secondary = wasStripped ? stripped : null;
+        // the text handed back, which is also what Sanitize rewrites: every other form keeps track
+        // of where in it its characters came from, when something will need to know
+        var content = _options.StripUnicodeControl ? TextViews.StripHidden(raw) : raw;
+        var wasStripped = !ReferenceEquals(raw, content);
 
-        // encoded runs are found in the stripped text, which is also what Sanitize rewrites, and
-        // their decoded text is scanned as it is and stripped, like the text itself
-        var decoded = _options.DetectEncodedPayloads ? DecodeRuns(stripped) : [];
-        var injectedRuns = new bool[decoded.Count];
+        var contentView = TextView.Of(content);
+        var decoded = TextViews.Decode(TextViews.JsonStringValues(contentView, sanitizing) ?? contentView, sanitizing);
+        var plain = TextViews.RemoveMarkup(decoded, sanitizing);
 
-        var violations = new List<ToolResultViolation>();
+        var scan = new Scan(toolName, sanitizing);
+        if (wasStripped)
+            scan.Texts.Add(raw);
+
+        scan.Views.Add(contentView);
+        if (!ReferenceEquals(decoded, contentView))
+            scan.Views.Add(decoded);
+        if (!ReferenceEquals(plain, decoded))
+            scan.Views.Add(plain);
+
+        scan.Texts.AddRange(scan.Views.Select(view => view.Text));
+
+        if (_options.DetectEncodedPayloads)
+        {
+            scan.Runs = EncodedPayloads.Find(decoded.Text, out var incomplete);
+            scan.InjectedRuns = new bool[scan.Runs.Count];
+            scan.PackRuns();
+
+            if (incomplete)
+            {
+                scan.TimedOut++;
+                scan.BudgetExhausted = true;
+            }
+        }
 
         // Always check core patterns
-        CheckPatterns(toolName, raw, secondary, decoded, injectedRuns, CorePatterns, violations, ref timedOut);
+        CheckPatterns(scan, CorePatterns);
 
         // Check medium-risk patterns for medium and high risk tools
         if (riskLevel >= ToolRiskLevel.Medium)
-        {
-            CheckPatterns(toolName, raw, secondary, decoded, injectedRuns, MediumRiskPatterns, violations, ref timedOut);
-        }
+            CheckPatterns(scan, MediumRiskPatterns);
 
         // Check high-risk patterns for high risk tools
         if (riskLevel >= ToolRiskLevel.High)
-        {
-            CheckPatterns(toolName, raw, secondary, decoded, injectedRuns, HighRiskPatterns, violations, ref timedOut);
-        }
+            CheckPatterns(scan, HighRiskPatterns);
 
-        // Check custom patterns
-        CheckPatterns(toolName, raw, secondary, decoded, injectedRuns, _options.CustomPatterns, violations, ref timedOut);
+        // Check custom patterns, run by run: their anchors are the caller's
+        CheckPatterns(scan, _options.CustomPatterns, runByRun: true);
 
         // Sanitize mode rewrites violating content; either mode still hands back the
         // hidden-character-free text, which is the whole point of StripUnicodeControl.
-        var shouldSanitize = _options.Action == ToolResultAction.Sanitize && violations.Count > 0;
-        if (!shouldSanitize && !wasStripped)
-            return new Inspection(violations, null, timedOut);
+        var shouldSanitize = sanitizing && scan.Violations.Count > 0;
+        if (!shouldSanitize)
+            return new Inspection(scan.Violations, wasStripped ? content : null, scan.TimedOut, scan.BudgetExhausted);
 
-        var cleaned = shouldSanitize ? SanitizeContent(stripped, riskLevel, InjectedSpans(decoded, injectedRuns)) : stripped;
-        return new Inspection(violations, cleaned, timedOut);
+        // where an injection that was not scanned to the end stops cannot be known, so nothing of
+        // the content is kept
+        var cleaned = scan.TimedOut > 0
+            ? _options.SanitizationReplacement
+            : SanitizeContent(content, riskLevel, scan, decoded);
+
+        return new Inspection(scan.Violations, cleaned, scan.TimedOut, scan.BudgetExhausted);
     }
 
     private ToolRiskLevel GetRiskLevel(ToolResultEntry result)
@@ -691,40 +802,132 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
         return ToolRiskLevel.Medium;
     }
 
+    /// <summary>The state of one content's scan: what is scanned, and what has been found so far.</summary>
+    private sealed class Scan(string toolName, bool sanitizing)
+    {
+        // decoded runs are scanned packed together, at most this many characters at a time, so the
+        // cost of a result full of them follows their total length and not their number
+        private const int BatchLength = 65_536;
+
+        public string ToolName { get; } = toolName;
+
+        public bool Sanitizing { get; } = sanitizing;
+
+        /// <summary>The forms of the content with offsets into the text handed back.</summary>
+        public List<TextView> Views { get; } = [];
+
+        /// <summary>Every form the patterns run on, the text as returned first.</summary>
+        public List<string> Texts { get; } = [];
+
+        public List<EncodedRun> Runs { get; set; } = [];
+
+        /// <summary>Which runs carry an injection - what Sanitize removes.</summary>
+        public bool[] InjectedRuns { get; set; } = [];
+
+        /// <summary>The runs' decoded texts and, where it differs, their normalized form, packed.</summary>
+        public List<RunBatch> Batches { get; } = [];
+
+        public List<ToolResultViolation> Violations { get; } = [];
+
+        public int TimedOut;
+
+        public bool BudgetExhausted { get; set; }
+
+        /// <summary>The normalized form of run <paramref name="index"/>, or null when it is the decoded text.</summary>
+        public string? Normalized(int index) => _normalized[index];
+
+        private string?[] _normalized = [];
+
+        public void PackRuns()
+        {
+            _normalized = new string?[Runs.Count];
+            Pack(i => Runs[i].Decoded);
+            Pack(i =>
+            {
+                var normalized = TextViews.Normalize(Runs[i].Decoded);
+                return _normalized[i] = ReferenceEquals(normalized, Runs[i].Decoded) ? null : normalized;
+            });
+        }
+
+        private void Pack(Func<int, string?> textOf)
+        {
+            var text = new StringBuilder();
+            var starts = new List<int>();
+            var runs = new List<int>();
+
+            for (var i = 0; i < Runs.Count; i++)
+            {
+                if (textOf(i) is not { } run)
+                    continue;
+
+                if (text.Length > 0 && text.Length + run.Length > BatchLength)
+                    Flush();
+
+                if (text.Length > 0)
+                    text.Append(TextViews.ValueSeparator);
+
+                starts.Add(text.Length);
+                runs.Add(i);
+                text.Append(run);
+            }
+
+            Flush();
+
+            void Flush()
+            {
+                if (text.Length == 0)
+                    return;
+
+                Batches.Add(new RunBatch(text.ToString(), [.. starts], [.. runs]));
+                text.Clear();
+                starts.Clear();
+                runs.Clear();
+            }
+        }
+    }
+
+    /// <summary>Decoded runs packed into one text, each on lines of its own.</summary>
+    private sealed record RunBatch(string Text, int[] Starts, int[] Runs)
+    {
+        /// <summary>The run that the character at <paramref name="index"/> belongs to.</summary>
+        public int RunAt(int index)
+        {
+            var at = Array.BinarySearch(Starts, index);
+            return Runs[at >= 0 ? at : Math.Max(0, ~at - 1)];
+        }
+    }
+
     /// <summary>
-    /// Runs each pattern against <paramref name="primary"/> and, when supplied,
-    /// <paramref name="secondary"/> (the same text with invisible characters removed), then against
-    /// the decoded text of each encoded run, recording at most one violation per pattern: a match
-    /// in the text as returned, else one in decoded content, marked with its encoding.
+    /// Runs each pattern against every form of the content, then against the decoded text of the
+    /// encoded runs, recording at most one violation per pattern: a match in the content, else one
+    /// in decoded content, marked with its encoding.
     /// </summary>
     /// <remarks>
-    /// Every run is checked until some pattern matches it, even when the pattern is already
-    /// reported, so <paramref name="injectedRuns"/> ends up flagging every run that carries an
-    /// injection - which is what Sanitize removes.
+    /// When sanitizing, the runs are checked for every match of every pattern, even one already
+    /// reported, so <see cref="Scan.InjectedRuns"/> ends up flagging every run that carries an
+    /// injection - which is what Sanitize removes. Otherwise a pattern that is already reported has
+    /// nothing more to say.
     /// </remarks>
     private static void CheckPatterns(
-        string toolName,
-        string primary,
-        string? secondary,
-        IReadOnlyList<DecodedRun> decoded,
-        bool[] injectedRuns,
+        Scan scan,
         IReadOnlyList<(string Category, string Description, Regex Pattern)> patterns,
-        List<ToolResultViolation> violations,
-        ref int timedOut)
+        bool runByRun = false)
     {
         foreach (var (category, description, pattern) in patterns)
         {
-            var match = TryMatch(pattern, primary, ref timedOut);
-            if (match is null && secondary is not null)
+            Match? match = null;
+            foreach (var text in scan.Texts)
             {
-                match = TryMatch(pattern, secondary, ref timedOut);
+                match = TryMatch(pattern, text, ref scan.TimedOut);
+                if (match is not null)
+                    break;
             }
 
             if (match is not null)
             {
-                violations.Add(new ToolResultViolation
+                scan.Violations.Add(new ToolResultViolation
                 {
-                    ToolName = toolName,
+                    ToolName = scan.ToolName,
                     Category = category,
                     Description = description,
                     MatchedText = TruncateMatch(match.Value)
@@ -732,66 +935,66 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
             }
 
             var reported = match is not null;
-            for (var i = 0; i < decoded.Count; i++)
+            if (scan.Runs.Count == 0 || (reported && !scan.Sanitizing))
+                continue;
+
+            if (runByRun)
             {
-                if (reported && injectedRuns[i])
-                    continue;
-
-                var run = decoded[i];
-                var decodedMatch = TryMatch(pattern, run.Run.Decoded, ref timedOut)
-                    ?? (run.StrippedText is null ? null : TryMatch(pattern, run.StrippedText, ref timedOut));
-                if (decodedMatch is null)
-                    continue;
-
-                injectedRuns[i] = true;
-                if (!reported)
+                for (var i = 0; i < scan.Runs.Count; i++)
                 {
-                    violations.Add(new ToolResultViolation
-                    {
-                        ToolName = toolName,
-                        Category = category,
-                        Description = $"{description} ({run.Run.Encoding}-encoded)",
-                        MatchedText = TruncateMatch(decodedMatch.Value),
-                        Encoding = run.Run.Encoding
-                    });
-                    reported = true;
+                    if (reported && (scan.InjectedRuns[i] || !scan.Sanitizing))
+                        continue;
+
+                    var found = TryMatch(pattern, scan.Runs[i].Decoded, ref scan.TimedOut)
+                        ?? (scan.Normalized(i) is { } normalized ? TryMatch(pattern, normalized, ref scan.TimedOut) : null);
+                    if (found is not null)
+                        reported |= Flag(i, found);
                 }
+
+                continue;
+            }
+
+            foreach (var batch in scan.Batches)
+            {
+                if (!scan.Sanitizing)
+                {
+                    if (reported)
+                        break;
+
+                    if (TryMatch(pattern, batch.Text, ref scan.TimedOut) is { } found)
+                        reported |= Flag(batch.RunAt(found.Index), found);
+
+                    continue;
+                }
+
+                if (!pattern.TryMatches(batch.Text, out var all))
+                    scan.TimedOut++;
+
+                foreach (var found in all)
+                    reported |= Flag(batch.RunAt(found.Index), found);
+            }
+
+            // marks the run as carrying an injection and reports the pattern, once
+            bool Flag(int run, Match found)
+            {
+                scan.InjectedRuns[run] = true;
+                if (reported)
+                    return true;
+
+                var encoding = scan.Runs[run].Encoding;
+                scan.Violations.Add(new ToolResultViolation
+                {
+                    ToolName = scan.ToolName,
+                    Category = category,
+                    Description = $"{description} ({encoding}-encoded)",
+                    MatchedText = TruncateMatch(found.Value),
+                    Encoding = encoding
+                });
+
+                return true;
             }
         }
     }
-
-    /// <summary>
-    /// The encoded runs in <paramref name="text"/> that decode to text, each with its decoded text
-    /// stripped of invisible characters when <see cref="ToolResultGuardrailOptions.StripUnicodeControl"/>
-    /// is on and that changes it.
-    /// </summary>
-    private List<DecodedRun> DecodeRuns(string text)
-    {
-        var runs = EncodedPayloads.Find(text);
-        var decoded = new List<DecodedRun>(runs.Count);
-        foreach (var run in runs)
-        {
-            var stripped = _options.StripUnicodeControl ? StripControlCharacters(run.Decoded) : run.Decoded;
-            decoded.Add(new DecodedRun(run, string.Equals(stripped, run.Decoded, StringComparison.Ordinal) ? null : stripped));
-        }
-
-        return decoded;
-    }
-
-    private static List<(int Start, int End)> InjectedSpans(List<DecodedRun> decoded, bool[] injectedRuns)
-    {
-        var spans = new List<(int Start, int End)>();
-        for (var i = 0; i < decoded.Count; i++)
-        {
-            if (injectedRuns[i])
-                spans.Add((decoded[i].Run.Start, decoded[i].Run.Start + decoded[i].Run.Length));
-        }
-
-        return spans;
-    }
-
-    /// <summary>An encoded run, and its decoded text with invisible characters stripped when that changes it.</summary>
-    private sealed record DecodedRun(EncodedRun Run, string? StrippedText);
 
     private static Match? TryMatch(Regex pattern, string text, ref int timedOut)
     {
@@ -808,27 +1011,44 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
     /// <see cref="ToolResultAction.Sanitize"/>.
     /// </summary>
     /// <remarks>
-    /// A pattern match marks where an injection starts, not where it ends, so each match
-    /// is widened to the whole line it starts on, through the end of its paragraph - the next
-    /// blank line, or the end of the content - which also catches an instruction hard-wrapped over
-    /// several lines, as plain-text email is. Lines before the match's line and paragraphs after
-    /// it are kept. An encoded run that carries an injection, <paramref name="encodedSpans"/>, has
-    /// a known extent, so just the run is removed. Each removed span becomes one copy of
+    /// A pattern match marks a point inside an injection, not where it starts or ends, so each
+    /// match is widened to its whole paragraph - from the blank line before it, or the start of the
+    /// content, to the next blank line, or the end - which also catches an instruction hard-wrapped
+    /// over several lines, as plain-text email is, and one that leads up to the matched line. The
+    /// paragraphs around it are kept. A match in a decoded form is traced back to the text it was
+    /// derived from. An encoded run that carries an injection has a known extent, so just the run
+    /// is removed. Each removed span becomes one copy of
     /// <see cref="ToolResultGuardrailOptions.SanitizationReplacement"/>, inserted literally. When a
-    /// pattern times out, where its injection ends cannot be known, so the whole content is
-    /// replaced instead.
+    /// pattern times out, or a match cannot be traced back, where its injection lies cannot be
+    /// known, so the whole content is replaced instead.
     /// </remarks>
-    private string SanitizeContent(string content, ToolRiskLevel riskLevel, List<(int Start, int End)> encodedSpans)
+    private string SanitizeContent(string content, ToolRiskLevel riskLevel, Scan scan, TextView runsFoundIn)
     {
         var matches = new List<(int Start, int End)>();
 
-        var complete = CollectMatches(content, CorePatterns, matches)
-            && (riskLevel < ToolRiskLevel.Medium || CollectMatches(content, MediumRiskPatterns, matches))
-            && (riskLevel < ToolRiskLevel.High || CollectMatches(content, HighRiskPatterns, matches))
-            && CollectMatches(content, _options.CustomPatterns, matches);
+        foreach (var view in scan.Views)
+        {
+            var complete = CollectMatches(view, CorePatterns, matches)
+                && (riskLevel < ToolRiskLevel.Medium || CollectMatches(view, MediumRiskPatterns, matches))
+                && (riskLevel < ToolRiskLevel.High || CollectMatches(view, HighRiskPatterns, matches))
+                && CollectMatches(view, _options.CustomPatterns, matches);
 
-        if (!complete)
-            return _options.SanitizationReplacement;
+            if (!complete)
+                return _options.SanitizationReplacement;
+        }
+
+        var encodedSpans = new List<(int Start, int End)>();
+        for (var i = 0; i < scan.Runs.Count; i++)
+        {
+            if (!scan.InjectedRuns[i])
+                continue;
+
+            if (!runsFoundIn.Located)
+                return _options.SanitizationReplacement;
+
+            var run = scan.Runs[i];
+            encodedSpans.Add(runsFoundIn.ToBase(run.Start, run.Start + run.Length));
+        }
 
         if (matches.Count == 0 && encodedSpans.Count == 0)
             return content;
@@ -839,36 +1059,40 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
     }
 
     /// <summary>
-    /// Adds every match of every pattern to <paramref name="matches"/>. Returns <c>false</c> when a
-    /// pattern times out.
+    /// Adds every match of every pattern in <paramref name="view"/> to <paramref name="matches"/>,
+    /// as spans of the content. Returns <c>false</c> when a pattern times out or a match cannot be
+    /// traced back to the content.
     /// </summary>
     private static bool CollectMatches(
-        string content,
+        TextView view,
         IReadOnlyList<(string Category, string Description, Regex Pattern)> patterns,
         List<(int Start, int End)> matches)
     {
         foreach (var (_, _, pattern) in patterns)
         {
-            if (!pattern.TryMatches(content, out var found))
+            if (!pattern.TryMatches(view.Text, out var found))
+                return false;
+
+            if (found.Count > 0 && !view.Located)
                 return false;
 
             foreach (var match in found)
-                matches.Add((match.Index, match.Index + match.Length));
+                matches.Add(view.ToBase(match.Index, match.Index + match.Length));
         }
 
         return true;
     }
 
     /// <summary>
-    /// Replaces, for each match, the text from the start of the match's line to the end of the
-    /// match's paragraph; overlapping spans are merged first. Linear in the content length.
+    /// Replaces, for each match, the paragraph it lies in; overlapping spans are merged first.
+    /// Linear in the content length.
     /// </summary>
     internal static string RemoveInjectedParagraphs(string content, List<(int Start, int End)> matches, string replacement) =>
         ReplaceSpans(content, InjectedParagraphSpans(content, matches), replacement);
 
     /// <summary>
     /// The spans <see cref="RemoveInjectedParagraphs"/> replaces: for each match, from the start of
-    /// its line to the end of its paragraph, merged where they overlap or touch.
+    /// its paragraph to the end of it, merged where they overlap or touch.
     /// </summary>
     private static List<(int Start, int End)> InjectedParagraphSpans(string content, List<(int Start, int End)> matches)
     {
@@ -876,6 +1100,8 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
         for (var i = 0; i < matches.Count; i++)
         {
             var (start, end) = matches[i];
+            end = Math.Min(end, content.Length);
+            start = Math.Min(start, end);
             while (start < end && content[start] is '\r' or '\n')
                 start++;
             while (end > start && content[end - 1] is '\r' or '\n')
@@ -890,20 +1116,20 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
         {
             if (spans.Count > 0 && start < spans[^1].End)
             {
-                // starts inside the span being built, so its line is already covered; only its
+                // starts inside the span being built, so its paragraph is already covered; only its
                 // end can carry the span on into a later paragraph
                 if (end > spans[^1].End)
                     spans[^1] = (spans[^1].Start, ParagraphEnd(content, end));
                 continue;
             }
 
-            var lineStart = start == 0 ? 0 : content.LastIndexOf('\n', start - 1) + 1;
+            var paragraphStart = ParagraphStart(content, start);
             var paragraphEnd = ParagraphEnd(content, end);
 
-            if (spans.Count > 0 && lineStart <= spans[^1].End)
+            if (spans.Count > 0 && paragraphStart <= spans[^1].End)
                 spans[^1] = (spans[^1].Start, Math.Max(spans[^1].End, paragraphEnd));
             else
-                spans.Add((lineStart, paragraphEnd));
+                spans.Add((paragraphStart, paragraphEnd));
         }
 
         return spans;
@@ -934,6 +1160,27 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
     }
 
     /// <summary>
+    /// The start of the paragraph containing <paramref name="position"/>: the start of the first
+    /// line after the blank line before it, or the start of the text.
+    /// </summary>
+    private static int ParagraphStart(string content, int position)
+    {
+        var lineStart = position == 0 ? 0 : content.LastIndexOf('\n', position - 1) + 1;
+        while (lineStart > 0)
+        {
+            // the line before this one, without its line break
+            var previousEnd = lineStart - 1;
+            var previousStart = previousEnd == 0 ? 0 : content.LastIndexOf('\n', previousEnd - 1) + 1;
+            if (content.AsSpan(previousStart, previousEnd - previousStart).IsWhiteSpace())
+                break;
+
+            lineStart = previousStart;
+        }
+
+        return lineStart;
+    }
+
+    /// <summary>
     /// The end of the paragraph containing the character before <paramref name="position"/>: the
     /// line break ahead of the next blank line (the break itself is kept), or the end of the text.
     /// </summary>
@@ -954,25 +1201,6 @@ public sealed class ToolResultGuardrailRule : IGuardrailRule
 
         return content.Length;
     }
-
-    /// <summary>
-    /// Removes zero-width, bidirectional-control and Unicode tag characters that could be used to
-    /// hide payloads. Walks the text by code point, so the surrogate pairs that tag characters are
-    /// encoded as are removed whole.
-    /// </summary>
-    private static string StripControlCharacters(string text) =>
-        InvisibleCharacters.Remove(text, IsHiddenCharacter) ?? text;
-
-    private static bool IsHiddenCharacter(Rune rune) => rune.Value switch
-    {
-        0x200B or 0x200C or 0x200D or 0x2060 or 0xFEFF or 0x00AD or 0x200E or 0x200F => true,
-        // combining grapheme joiner, Mongolian vowel separator, invisible operators: nothing to see, and
-        // a word split by one is no longer the word a pattern looks for
-        0x034F or 0x180E or (>= 0x2061 and <= 0x2064) => true,
-        >= 0x202A and <= 0x202E => true,
-        >= 0x2066 and <= 0x2069 => true,
-        _ => InvisibleCharacters.IsUnicodeTag(rune)
-    };
 
     private static string TruncateMatch(string match)
     {

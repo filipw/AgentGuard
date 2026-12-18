@@ -299,6 +299,59 @@ public class WindowedClassifierTests
         session.DisposeCount.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData(float.NaN, ErrorBehavior.FailClosed, true)]
+    [InlineData(float.PositiveInfinity, ErrorBehavior.FailClosed, true)]
+    [InlineData(float.NegativeInfinity, ErrorBehavior.FailClosed, true)]
+    [InlineData(float.NaN, ErrorBehavior.FailOpen, false)]
+    public void ShouldSettleAsAnError_WhenAScoreIsNotAFiniteNumber(float score, ErrorBehavior onError, bool expectBlocked)
+    {
+        using var classifier = Create(_ => score, onError);
+
+        var result = classifier.Evaluate(WindowingTestHelpers.Words(4), CancellationToken.None, out _);
+
+        result.Should().NotBeNull("a score that is not a number is neither a block nor a pass");
+        result!.IsError.Should().BeTrue();
+        result.IsBlocked.Should().Be(expectBlocked);
+        result.Metadata!["errorDetail"].Should().BeOfType<string>().Which.Should().StartWith("InvalidDataException:");
+    }
+
+    [Fact]
+    public void ShouldSettleAsAnError_WhenAPartOfTheScoreTheRankLeavesOutIsNotFinite()
+    {
+        using var classifier = new WindowedClassifier<(float Main, float Other)>(
+            new StubRule(),
+            "Stub",
+            "StubOptions",
+            session: null,
+            _ => (0.1f, float.NaN),
+            score => score.Main >= 0.5f,
+            score => score.Main,
+            new TextWindowSplitter(WindowingTestHelpers.CountWords, windowSize: 8, windowOverlap: 2),
+            maxWindows: 0,
+            ErrorBehavior.FailClosed,
+            isFinite: score => float.IsFinite(score.Other));
+
+        var result = classifier.Evaluate(WindowingTestHelpers.Words(4), CancellationToken.None, out _);
+
+        result.Should().NotBeNull();
+        result!.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeTrue();
+    }
+
+    [Fact]
+    public void ShouldHandTheBlockingVerdictToTheRule_WhenAnotherWindowsScoreIsNotFinite()
+    {
+        using var classifier = Create(text => text.Contains("INJECT") ? 0.9f : float.NaN, ErrorBehavior.FailOpen);
+        var text = WindowingTestHelpers.WordsWithMarker(40, 30, "INJECT");
+
+        var result = classifier.Evaluate(text, CancellationToken.None, out var blocked);
+
+        result.Should().BeNull("a window that blocks decides the verdict");
+        blocked.IsBlocked.Should().BeTrue();
+        blocked.Score.Should().Be(0.9f);
+    }
+
     private static float Score(string text) => text.Contains("INJECT") ? 0.9f : 0.1f;
 
     private static WindowedClassifier<float> Create(

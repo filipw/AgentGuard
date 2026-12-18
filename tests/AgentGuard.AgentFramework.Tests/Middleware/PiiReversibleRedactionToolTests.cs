@@ -401,7 +401,7 @@ public partial class PiiReversibleRedactionToolTests
     private static List<ChatMessage> History(AIAgent agent, AgentSession session) =>
         agent.GetService<InMemoryChatHistoryProvider>()!.GetMessages(session);
 
-    [GeneratedRegex("A[Q-Za-f][A-Za-z0-9_-]{37,}")]
+    [GeneratedRegex("A[g-v][A-Za-z0-9_-]{37,}")]
     private static partial Regex TokenPattern();
 
     private static string TokenIn(string text) =>

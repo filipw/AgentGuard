@@ -1,6 +1,5 @@
 using System.Net;
 using System.Text;
-using System.Text.Json.Nodes;
 using AgentGuard.Azure.Pii;
 using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Builders;
@@ -14,8 +13,9 @@ using Xunit;
 namespace AgentGuard.Azure.Tests;
 
 /// <summary>
-/// What the Azure-backed PII rule reports when Azure AI Language could not analyze the text, or
-/// could analyze only part of it.
+/// What the Azure-backed PII rule reports when Azure AI Language could not analyze the text. Failing
+/// open is an explicit choice, and only an outage (a transport failure, a 429 or 5xx, a timeout) is
+/// ridden out; a long text is analyzed whole or not at all.
 /// </summary>
 public class AzurePiiFailureTests
 {
@@ -32,6 +32,7 @@ public class AzurePiiFailureTests
             SubscriptionKey = "key",
             FailOpen = failOpen,
             OnError = onError,
+            MaxRetries = 0,
         };
 
         return new GuardrailPolicyBuilder()
@@ -77,12 +78,11 @@ public class AzurePiiFailureTests
     }
 
     [Theory]
-    [InlineData(HttpStatusCode.Unauthorized)]
     [InlineData(HttpStatusCode.TooManyRequests)]
     [InlineData(HttpStatusCode.InternalServerError)]
-    public async Task EvaluateAsync_ShouldReportAnError_WhenAzureAnswersWithAFailureStatus(HttpStatusCode status)
+    public async Task EvaluateAsync_ShouldReportAnError_WhenAzureIsOverloadedAndTheRuleFailsOpen(HttpStatusCode status)
     {
-        var rule = Rule(new LanguageHandler(_ => new HttpResponseMessage(status)));
+        var rule = Rule(new FakeAzureLanguage(_ => new HttpResponseMessage(status)));
 
         var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
 
@@ -91,24 +91,71 @@ public class AzurePiiFailureTests
         result.ModifiedText.Should().Be("John Smith's email is <EMAIL_ADDRESS>");
     }
 
-    [Fact]
-    public async Task EvaluateAsync_ShouldReportAnError_WhenAzureRejectsTheDocument()
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task EvaluateAsync_ShouldThrow_WhenAzureRejectsTheRequestAndTheRuleFailsOpen(HttpStatusCode status)
     {
-        var rule = Rule(new LanguageHandler(_ => LambdaHttpHandler.Json(
-            """
-            { "kind": "PiiEntityRecognitionResults", "results": { "documents": [], "errors": [
-                { "id": "1", "error": { "code": "InvalidArgument", "message": "Invalid document in request." } }
-            ] } }
-            """)));
+        // a wrong key or endpoint will not go away: failing open on it would switch the detection off for good
+        var rule = Rule(new FakeAzureLanguage(_ => new HttpResponseMessage(status)));
+
+        var act = async () => await rule.EvaluateAsync(Context(TextWithNameAndEmail));
+
+        (await act.Should().ThrowAsync<AzurePiiException>()).Which.StatusCode.Should().Be(status);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenAzureAnswersWithAFailureStatus(HttpStatusCode status)
+    {
+        var rule = Rule(new FakeAzureLanguage(_ => new HttpResponseMessage(status)), failOpen: false);
 
         var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
 
         result.IsError.Should().BeTrue();
-        result.Metadata!["errorDetail"].Should().BeOfType<string>().Which.Should().Contain("Invalid document in request.");
+        result.IsBlocked.Should().BeTrue();
+        result.IsModified.Should().BeFalse();
     }
 
-    [Fact]
-    public async Task EvaluateAsync_ShouldReportAnError_WhenAzureDoesNotAnswerInTime()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EvaluateAsync_ShouldNeverPassADocumentAzureRejected(bool failOpen)
+    {
+        const string serviceText = "Invalid document in request.";
+        var rule = Rule(
+            new FakeAzureLanguage(_ => LambdaHttpHandler.Json(
+                $$"""
+                { "kind": "PiiEntityRecognitionResults", "results": { "documents": [], "errors": [
+                    { "id": "1", "error": { "code": "InvalidArgument", "message": "{{serviceText}}" } }
+                ] } }
+                """)),
+            failOpen);
+
+        if (failOpen)
+        {
+            var act = async () => await rule.EvaluateAsync(Context(TextWithNameAndEmail));
+            await act.Should().ThrowAsync<AzurePiiException>();
+            return;
+        }
+
+        var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
+
+        result.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeTrue();
+
+        // the service's free text can quote the document, so only its error code is reported
+        var detail = result.Metadata!["errorDetail"].Should().BeOfType<string>().Subject;
+        detail.Should().Contain("InvalidArgument").And.NotContain(serviceText);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task EvaluateAsync_ShouldReportAnError_WhenAzureDoesNotAnswerInTime(bool failOpen, bool blocked)
     {
         var azureOptions = new AzurePiiOptions
         {
@@ -116,6 +163,7 @@ public class AzurePiiFailureTests
             Endpoint = "https://my-resource.cognitiveservices.azure.com",
             SubscriptionKey = "key",
             Timeout = TimeSpan.FromMilliseconds(50),
+            FailOpen = failOpen,
         };
         var rule = new GuardrailPolicyBuilder()
             .RedactPiiWithAzure(new AzurePiiClient(new HttpClient(LambdaHttpHandler.Hanging()), azureOptions), azureOptions)
@@ -125,8 +173,31 @@ public class AzurePiiFailureTests
         var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
 
         result.IsError.Should().BeTrue();
-        result.IsBlocked.Should().BeFalse();
-        result.ModifiedText.Should().Be("John Smith's email is <EMAIL_ADDRESS>");
+        result.IsBlocked.Should().Be(blocked);
+        if (!blocked)
+            result.ModifiedText.Should().Be("John Smith's email is <EMAIL_ADDRESS>");
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenAzureFailsAndFailOpenIsLeftAtItsDefault()
+    {
+        var azureOptions = new AzurePiiOptions
+        {
+            SupportedEntities = [PiiEntities.Person],
+            Endpoint = "https://my-resource.cognitiveservices.azure.com",
+            SubscriptionKey = "key",
+            MaxRetries = 0,
+        };
+        var rule = new GuardrailPolicyBuilder()
+            .RedactPiiWithAzure(new AzurePiiClient(new HttpClient(LambdaHttpHandler.Unreachable()), azureOptions), azureOptions)
+            .Build()
+            .Rules.Single();
+
+        var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
+
+        result.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeTrue("an unreachable service must not let unchecked text through unless that was asked for");
+        result.IsModified.Should().BeFalse();
     }
 
     [Fact]
@@ -145,7 +216,7 @@ public class AzurePiiFailureTests
     [Fact]
     public async Task EvaluateAsync_ShouldNotReportAnError_WhenAzureAnswers()
     {
-        var rule = Rule(new LanguageHandler());
+        var rule = Rule(new FakeAzureLanguage());
 
         var result = await rule.EvaluateAsync(Context(TextWithNameAndEmail));
 
@@ -175,35 +246,36 @@ public class AzurePiiFailureTests
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
 
-    // a long text of which Azure analyzed only some windows is not a fully checked text
+    // a long text is sent as several documents, five to a request; one request failing means the text
+    // was not analyzed, and nothing Azure found in the others is used
+
+    private static string LongText() =>
+        "John Smith opened, write to john@example.com. " + Words(30_000) + " John Smith closed.";
 
     [Fact]
-    public async Task EvaluateAsync_ShouldReportAnErrorAndKeepWhatWasFound_WhenOneWindowOfALongTextFails()
+    public async Task EvaluateAsync_ShouldReportAnErrorAndKeepLocalRedactions_WhenOneRequestOfALongTextFails()
     {
-        var text = "John Smith opened. " + Words(7_000) + " Then John Smith spoke. " + Words(7_000) + " John Smith closed.";
-        var handler = new LanguageHandler(call => call == 1 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) : null);
+        var handler = new FakeAzureLanguage(request => request == 1 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) : null);
         var rule = Rule(handler);
 
-        var result = await rule.EvaluateAsync(Context(text));
+        var result = await rule.EvaluateAsync(Context(LongText()));
 
-        handler.Calls.Should().BeGreaterThan(2);
+        handler.Requests.Should().Be(2, "the text needs more documents than one request takes");
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeFalse();
-        result.IsModified.Should().BeTrue();
-        result.ModifiedText.Should().StartWith("<PERSON> opened. ").And.EndWith(" <PERSON> closed.");
+        result.ModifiedText.Should().StartWith("John Smith opened, write to <EMAIL_ADDRESS>. ").And.EndWith(" John Smith closed.");
         result.Metadata!["errorDetail"].Should().BeOfType<string>().Which.Should().Contain("429");
-        result.Metadata["entityTypes"].Should().BeEquivalentTo(new[] { PiiEntities.Person });
+        result.Metadata["entityTypes"].Should().BeEquivalentTo(new[] { PiiEntities.EmailAddress });
     }
 
     [Fact]
-    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenOneWindowOfALongTextFailsAndFailOpenIsOff()
+    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenOneRequestOfALongTextFailsAndFailOpenIsOff()
     {
-        var text = "John Smith opened. " + Words(12_000);
         var rule = Rule(
-            new LanguageHandler(call => call == 1 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) : null),
+            new FakeAzureLanguage(request => request == 1 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) : null),
             failOpen: false);
 
-        var result = await rule.EvaluateAsync(Context(text));
+        var result = await rule.EvaluateAsync(Context(LongText()));
 
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeTrue();
@@ -211,15 +283,16 @@ public class AzurePiiFailureTests
     }
 
     [Fact]
-    public async Task EvaluateAsync_ShouldNotReportAnError_WhenEveryWindowOfALongTextIsAnalyzed()
+    public async Task EvaluateAsync_ShouldNotReportAnError_WhenEveryDocumentOfALongTextIsAnalyzed()
     {
-        var text = "John Smith opened. " + Words(12_000);
-        var rule = Rule(new LanguageHandler());
+        var handler = new FakeAzureLanguage();
+        var rule = Rule(handler);
 
-        var result = await rule.EvaluateAsync(Context(text));
+        var result = await rule.EvaluateAsync(Context(LongText()));
 
         result.IsError.Should().BeFalse();
-        result.ModifiedText.Should().StartWith("<PERSON> opened. ");
+        result.ModifiedText.Should().StartWith("<PERSON> opened, write to <EMAIL_ADDRESS>. ").And.EndWith(" <PERSON> closed.");
+        handler.RejectedDocuments.Should().Be(0);
     }
 
     [Fact]
@@ -230,6 +303,8 @@ public class AzurePiiFailureTests
             SupportedEntities = [PiiEntities.Person],
             Endpoint = "https://my-resource.cognitiveservices.azure.com",
             SubscriptionKey = "key",
+            FailOpen = true,
+            MaxRetries = 0,
         };
         var policy = new GuardrailPolicyBuilder()
             .RedactPiiWithAzure(new AzurePiiClient(new HttpClient(LambdaHttpHandler.Unreachable()), azureOptions), azureOptions)
@@ -241,51 +316,5 @@ public class AzurePiiFailureTests
         result.IsBlocked.Should().BeFalse();
         result.FinalText.Should().Be("John Smith's email is <EMAIL_ADDRESS>");
         result.AllResults.Should().ContainSingle().Which.IsError.Should().BeTrue();
-    }
-
-    /// <summary>
-    /// Emulates Azure AI Language's <c>PiiEntityRecognition</c> call, reporting every "John Smith" as a
-    /// Person, unless <paramref name="failure"/> returns a response for the zero-based call index.
-    /// </summary>
-    private sealed class LanguageHandler(Func<int, HttpResponseMessage?>? failure = null) : HttpMessageHandler
-    {
-        private int _calls;
-
-        public int Calls => Volatile.Read(ref _calls);
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            var call = Interlocked.Increment(ref _calls) - 1;
-            if (failure?.Invoke(call) is { } failed)
-                return failed;
-
-            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!;
-            var text = body["analysisInput"]!["documents"]![0]!["text"]!.GetValue<string>();
-
-            var entities = new JsonArray();
-            for (var at = text.IndexOf("John Smith", StringComparison.Ordinal); at >= 0; at = text.IndexOf("John Smith", at + 1, StringComparison.Ordinal))
-            {
-                entities.Add(new JsonObject
-                {
-                    ["text"] = "John Smith",
-                    ["category"] = "Person",
-                    ["offset"] = at,
-                    ["length"] = 10,
-                    ["confidenceScore"] = 0.95
-                });
-            }
-
-            var response = new JsonObject
-            {
-                ["kind"] = "PiiEntityRecognitionResults",
-                ["results"] = new JsonObject
-                {
-                    ["documents"] = new JsonArray(new JsonObject { ["id"] = "1", ["entities"] = entities }),
-                    ["errors"] = new JsonArray(),
-                },
-            };
-
-            return LambdaHttpHandler.Json(response.ToJsonString());
-        }
     }
 }

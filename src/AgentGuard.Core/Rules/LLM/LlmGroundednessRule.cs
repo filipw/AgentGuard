@@ -26,8 +26,14 @@ public sealed class LlmGroundednessOptions
 
     /// <summary>
     /// Optional custom system prompt override. If null, the built-in prompt template is used.
-    /// Use {context} as a placeholder for the formatted conversation history.
+    /// Use {context} as a placeholder for the conversation history.
     /// </summary>
+    /// <remarks>
+    /// The history is not pasted into the system prompt: it is sent as a separate user-role message
+    /// placed before the response under judgement, and <c>{context}</c> becomes a short note that
+    /// tells the judge where the transcript is and that it is data. A prompt without the placeholder
+    /// gets no history.
+    /// </remarks>
     public string? SystemPrompt { get; init; }
 }
 
@@ -35,8 +41,28 @@ public sealed class LlmGroundednessOptions
 /// Checks whether an agent's response is grounded in the conversation context using an LLM classifier.
 /// Detects hallucinated facts, fabricated data, and claims not supported by the conversation history.
 /// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="GuardrailResult.Reason"/> is a fixed sentence. The claim the judge singled out is in
+/// <see cref="GuardrailResult.Metadata"/> under <see cref="UngroundedClaimKey"/>.
+/// </para>
+/// <para>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// nothing is known about groundedness. The result is an error that is never quiet: under
+/// <see cref="ErrorBehavior.FailOpen"/> the response passes with a warning, and
+/// <see cref="ErrorBehavior.FailClosed"/> blocks it.
+/// </para>
+/// </remarks>
 public sealed class LlmGroundednessRule : LlmGuardrailRule
 {
+    /// <summary>
+    /// Metadata key for the claim the judge found unsupported. The value is the judge's own words
+    /// and normally quotes the response it judged, so treat it as sensitive: it belongs in logs,
+    /// spans and ledgers only when <c>AgentGuardTelemetry.EnableSensitiveData</c> is on, and never
+    /// in what the caller is shown.
+    /// </summary>
+    public const string UngroundedClaimKey = "ungrounded_claim";
+
     private readonly LlmGroundednessOptions _options;
 
     /// <summary>Initializes a new instance of the <see cref="LlmGroundednessRule"/> class.</summary>
@@ -83,16 +109,12 @@ public sealed class LlmGroundednessRule : LlmGuardrailRule
     /// <inheritdoc />
     protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context)
     {
-        var conversationHistory = FormatConversationHistory(
-            context.Messages, heading: null, emptyPlaceholder: "(no conversation history available)");
-        var systemPrompt = _options.SystemPrompt?.Replace("{context}", conversationHistory)
-            ?? DefaultSystemPromptTemplate.Replace("{context}", conversationHistory);
-
-        return
-        [
-            new(ChatRole.System, systemPrompt),
-            new(ChatRole.User, context.Text)
-        ];
+        return BuildJudgeMessages(
+            _options.SystemPrompt ?? DefaultSystemPromptTemplate,
+            "{context}",
+            context,
+            heading: null,
+            emptyPlaceholder: "(no conversation history available)");
     }
 
     /// <inheritdoc />
@@ -106,7 +128,9 @@ public sealed class LlmGroundednessRule : LlmGuardrailRule
         if (verdict == LlmVerdict.Unparseable)
             return UnparseableVerdict(responseText);
 
-        var claim = ParseClaim(verdictLine);
+        // the claim is a quote from the response, and a reason is shown to the caller, logged and
+        // recorded. So the reason is a fixed sentence and the claim is metadata.
+        var metadata = new Dictionary<string, object> { [UngroundedClaimKey] = ParseClaim(verdictLine) };
 
         if (_options.Action == GroundednessAction.Warn)
         {
@@ -115,23 +139,17 @@ public sealed class LlmGroundednessRule : LlmGuardrailRule
             {
                 IsBlocked = false,
                 IsWarning = true,
-                Reason = $"Response contains ungrounded claim (warn only): {claim}",
-                Metadata = new Dictionary<string, object>
-                {
-                    ["ungrounded_claim"] = claim
-                }
+                Reason = "Response contains a claim the conversation does not support (warn only).",
+                Metadata = metadata
             };
         }
 
         return new GuardrailResult
         {
             IsBlocked = true,
-            Reason = $"Response contains ungrounded claim: {claim}",
+            Reason = "Response contains a claim the conversation does not support.",
             Severity = GuardrailSeverity.Medium,
-            Metadata = new Dictionary<string, object>
-            {
-                ["ungrounded_claim"] = claim
-            }
+            Metadata = metadata
         };
     }
 

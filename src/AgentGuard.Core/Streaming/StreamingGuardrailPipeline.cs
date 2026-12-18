@@ -117,6 +117,12 @@ public sealed partial class StreamingGuardrailPipeline
         // the most recent set of rule results, recorded on the end-of-stream pass entry
         IReadOnlyList<GuardrailResult> lastEvaluatedResults = [];
 
+        // a stream that ends without a verdict - the consumer left, the model failed, a rule threw -
+        // has still shown text that no end-of-stream check covered, and the ledger has to say so
+        using var record = new UndecidedStreamRecord(
+            () => EmitDecision(baseContext, accumulatedText.ToString(), lastEvaluatedResults,
+                AgentGuardTelemetry.Outcomes.Aborted, blockingResult: null, wasModified: modifiedMidStream));
+
         // classify rules into progressive and final-only. finalOnlyRules is not run here by
         // design - the end-of-stream pass below re-derives the full output rule set - but the
         // count is worth reporting so the chosen strategy is visible in traces.
@@ -170,6 +176,7 @@ public sealed partial class StreamingGuardrailPipeline
                             StreamingGuardrailEvent.Retract(result.BlockingResult!, totalYieldedChars));
                         yield return StreamingPipelineOutput.Event(
                             StreamingGuardrailEvent.Replace(replacementText, result.BlockingResult!, totalYieldedChars));
+                        record.Decided = true;
                         EmitDecision(baseContext, replacementText, result.AllResults,
                             AgentGuardTelemetry.Outcomes.Blocked, result.BlockingResult!, wasModified: false);
                         yield return StreamingPipelineOutput.Complete(
@@ -244,6 +251,7 @@ public sealed partial class StreamingGuardrailPipeline
                     StreamingGuardrailEvent.Retract(finalResult.BlockingResult!, totalYieldedChars));
                 yield return StreamingPipelineOutput.Event(
                     StreamingGuardrailEvent.Replace(replacementText, finalResult.BlockingResult!, totalYieldedChars));
+                record.Decided = true;
                 EmitDecision(baseContext, replacementText, finalResult.AllResults,
                     AgentGuardTelemetry.Outcomes.Blocked, finalResult.BlockingResult!, wasModified: false);
                 yield return StreamingPipelineOutput.Complete(
@@ -271,6 +279,7 @@ public sealed partial class StreamingGuardrailPipeline
                         finalResult.FinalText,
                         finalResult.AllResults.FirstOrDefault(r => r.IsModified) ?? GuardrailResult.Passed(),
                         totalYieldedChars));
+                record.Decided = true;
                 EmitDecision(baseContext, finalResult.FinalText, finalResult.AllResults,
                     AgentGuardTelemetry.Outcomes.Modified, blockingResult: null, wasModified: true);
                 yield return StreamingPipelineOutput.Complete(
@@ -286,6 +295,7 @@ public sealed partial class StreamingGuardrailPipeline
         {
             var finalText = accumulatedText.ToString();
             streamingActivity?.SetTag(AgentGuardTelemetry.Tags.Outcome, AgentGuardTelemetry.Outcomes.Modified);
+            record.Decided = true;
             EmitDecision(baseContext, finalText, lastEvaluatedResults,
                 AgentGuardTelemetry.Outcomes.Modified, blockingResult: null, wasModified: true);
             yield return StreamingPipelineOutput.Complete(StreamingFinalResult.Modified(finalText));
@@ -293,9 +303,22 @@ public sealed partial class StreamingGuardrailPipeline
         }
 
         streamingActivity?.SetTag(AgentGuardTelemetry.Tags.Outcome, AgentGuardTelemetry.Outcomes.Passed);
+        record.Decided = true;
         EmitDecision(baseContext, accumulatedText.ToString(), lastEvaluatedResults,
             AgentGuardTelemetry.Outcomes.Passed, blockingResult: null, wasModified: false);
         yield return StreamingPipelineOutput.Complete(StreamingFinalResult.Pass());
+    }
+
+    // runs its action when the stream is left before a decision was recorded for it
+    private sealed class UndecidedStreamRecord(Action onUndecided) : IDisposable
+    {
+        public bool Decided { get; set; }
+
+        public void Dispose()
+        {
+            if (!Decided)
+                onUndecided();
+        }
     }
 
     private bool ShouldEvaluate(int totalChars, int charsSinceLastCheck, DateTime lastCheckTime, bool firstCheckDone)
@@ -304,13 +327,21 @@ public sealed partial class StreamingGuardrailPipeline
         if (!firstCheckDone && totalChars < _options.MinCharsBeforeFirstCheck)
             return false;
 
+        // every check reads the whole text so far, so checks a fixed distance apart cost the square of
+        // the response's length - and one call to every remote rule each. Past the first few checks
+        // the distance grows with the text, which keeps the total work in proportion to its length.
+        var grown = (int)Math.Min(int.MaxValue, totalChars * _options.IntervalGrowth);
+        var interval = Math.Max(_options.EvaluationIntervalChars, grown);
+
         // character interval
-        if (charsSinceLastCheck >= _options.EvaluationIntervalChars)
+        if (charsSinceLastCheck >= interval)
             return true;
 
-        // time interval
+        // time interval; never sooner than the growing distance allows, or a slow stream would bring
+        // the cost back
         if (_options.EvaluationIntervalTime.HasValue &&
-            DateTime.UtcNow - lastCheckTime >= _options.EvaluationIntervalTime.Value)
+            DateTime.UtcNow - lastCheckTime >= _options.EvaluationIntervalTime.Value &&
+            charsSinceLastCheck >= grown)
             return true;
 
         return false;

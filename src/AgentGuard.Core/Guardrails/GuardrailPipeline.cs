@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Ledger;
+using AgentGuard.Core.Rules.LLM;
 using AgentGuard.Core.Rules.Normalization;
 using AgentGuard.Core.Telemetry;
 using Microsoft.Extensions.AI;
@@ -151,6 +152,24 @@ public sealed partial class GuardrailPipeline
                         results.Add(taggedViewResult);
                         return Blocked(taggedViewResult);
                     }
+
+                    // a rule that could not finish on the views, or that warns about them, says so like
+                    // it would about the text: the caller must not take the run for a clean one
+                    if (viewResult.IsError || viewResult.IsWarning)
+                    {
+                        var taggedViewResult = viewResult with
+                        {
+                            RuleName = rule.Name,
+                            Reason = $"{viewResult.Reason} (in decoded content)"
+                        };
+                        results.Add(taggedViewResult);
+                        LogErrorOrWarning(rule.Name, taggedViewResult);
+                    }
+
+                    // what a rule takes out of the text it takes out of the views too, so a later rule
+                    // - a remote classifier, a judge model - is not handed what was just redacted
+                    if (viewResult.IsModified && viewResult.ModifiedText is not null)
+                        decodedViews = [viewResult.ModifiedText];
                 }
 
                 // a rule that decoded the text hands its views over beside it; they are taken out of
@@ -399,6 +418,41 @@ public sealed partial class GuardrailPipeline
         };
     }
 
+    // the metadata in which a judge rule says, in its own words, what it objected to
+    private static readonly string[] ReaskDetailKeys =
+    [
+        LlmOutputPolicyRule.ViolationReasonKey,
+        LlmGroundednessRule.UngroundedClaimKey,
+        LlmCopyrightRule.CopyrightSourceKey
+    ];
+
+    private const int MaxReaskDetailLength = 500;
+
+    // What the model is told about the rejection. A judge rule's Reason is a fixed sentence, because a
+    // reason is logged, traced and shown to callers and the judge's own words can quote the text. The
+    // model being re-asked wrote that text and is handed it again here, so it may read them: they are
+    // what tells it what to change.
+    internal static string ReaskReason(GuardrailResult? blocking)
+    {
+        var reason = blocking?.Reason ?? "Output was blocked by a guardrail.";
+        if (blocking?.Metadata is not { } metadata)
+            return reason;
+
+        foreach (var key in ReaskDetailKeys)
+        {
+            if (!metadata.TryGetValue(key, out var value) || value is not string { Length: > 0 } detail)
+                continue;
+
+            var line = string.Join(' ', detail.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (line.Length > MaxReaskDetailLength)
+                line = line[..MaxReaskDetailLength] + "...";
+
+            return line.Length == 0 ? reason : $"{reason.TrimEnd('.')}: {line}";
+        }
+
+        return reason;
+    }
+
     private static List<ChatMessage> BuildReaskMessages(
         GuardrailContext originalContext,
         GuardrailPipelineResult blockedResult,
@@ -406,7 +460,7 @@ public sealed partial class GuardrailPipeline
     {
         var messages = new List<ChatMessage>();
 
-        var violationReason = blockedResult.BlockingResult?.Reason ?? "Output was blocked by a guardrail.";
+        var violationReason = ReaskReason(blockedResult.BlockingResult);
         var systemPrompt = options.SystemPromptTemplate
             .Replace("{violation_reason}", violationReason)
             .Replace("{original_response}", blockedResult.FinalText);

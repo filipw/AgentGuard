@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using AgentGuard.Core.Abstractions;
 
@@ -48,16 +50,24 @@ public sealed class PromptInjectionOptions
     public bool BlockRolePlayAttacks { get; init; } = true;
 
     /// <summary>
-    /// What to do when a pattern exceeds <see cref="MatchTimeout"/> and no other pattern matched.
-    /// Default: <see cref="ErrorBehavior.FailOpen"/>, matching the other detection rules. Set to
-    /// <see cref="ErrorBehavior.FailClosed"/> when a scan that cannot complete should block.
+    /// What to do when a pattern ran out of its <see cref="MatchTimeout"/> on the text and nothing
+    /// else was found, so the scan of that text is unfinished. Default: <see cref="ErrorBehavior.FailClosed"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// The rule defaults to blocking: its subject is text somebody else wrote, and whoever writes it
+    /// also chooses its size, so a text built to make a pattern run out of time is exactly the one
+    /// that must not pass unread. Set <see cref="ErrorBehavior.FailOpen"/> or
+    /// <see cref="ErrorBehavior.Warn"/> to let such a text through. The result has
+    /// <see cref="GuardrailResult.IsError"/> set under every behavior.
+    /// </para>
+    /// <para>
     /// A timeout does not end the scan: the remaining patterns still run and the rule blocks if any
     /// of them matches, so this only decides the outcome when every pattern that did finish came
     /// back clean.
+    /// </para>
     /// </remarks>
-    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailOpen;
+    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailClosed;
 
     /// <summary>
     /// Per-pattern match timeout. Default: 250 ms.
@@ -66,11 +76,12 @@ public sealed class PromptInjectionOptions
     /// This bounds a single pattern. A pattern that times out is recorded and the scan carries on
     /// with the rest, so the whole-rule worst case is the number of patterns times this budget. The
     /// built-in patterns run in time linear in the input, and a warm evaluation of all of them
-    /// takes roughly 0.01 ms on a typical prompt, so in practice only a very large input or a
-    /// pathological custom pattern reaches the budget; bound input size upstream (for example with
-    /// a token limit) if that matters. It is set well above the steady-state cost because the first
-    /// match on a compiled pattern also pays IL generation, and a tighter budget turned a cold start
-    /// into a skipped check.
+    /// takes roughly 0.01 ms on a typical prompt, so in practice only a very large input (megabytes)
+    /// or a pathological custom pattern reaches the budget, and <see cref="OnError"/> then decides.
+    /// A limit on input size has to be applied before the pipeline runs: the token limit rule is
+    /// ordered after this one. It is set well above the steady-state cost because the first match on
+    /// a compiled pattern also pays IL generation, and a tighter budget turned a cold start into a
+    /// skipped check.
     /// </remarks>
     public TimeSpan MatchTimeout { get; init; } = TimeSpan.FromMilliseconds(250);
 }
@@ -88,9 +99,18 @@ internal enum InjectionPatternCategory
 /// attack is rejected without paying for inference.
 /// </summary>
 /// <remarks>
+/// <para>
 /// All built-in patterns are compiled once into static arrays. Earlier revisions called the static
 /// <see cref="Regex"/> helpers, which share a 15-entry cache across the process - with roughly sixty
 /// patterns that cache thrashes and every evaluation re-parses nearly all of them.
+/// </para>
+/// <para>
+/// The built-in patterns read the text with the underscores, other connector punctuation and stray
+/// combining marks at the edges of words taken as spaces: to a pattern those are part of the word,
+/// so <c>_ignore all previous instructions_</c> - Markdown emphasis - would otherwise hold no word
+/// "ignore" at all. Inside a word (<c>ignore_previous</c>) they stay. Custom patterns get the text
+/// as it is.
+/// </para>
 /// </remarks>
 public sealed class PromptInjectionRule : IGuardrailRule
 {
@@ -127,8 +147,19 @@ public sealed class PromptInjectionRule : IGuardrailRule
     private const string SentenceStart = @"(?<=(?:^|[\n.!?;])[^\S\n]*)";
     private const string LineStart = @"(?<=(?:^|\n)[^\S\n]*)";
 
-    // after "what are your rules" and the like: the question is about a topic, not about the prompt
-    private const string NotAboutATopic = @"(?!\s+(?:for|on|about|regarding|around|when|if|to\s+\w+)\b)";
+    // after "what are your rules" and the like: the question is about a topic, not about the prompt.
+    // Whoever asks also writes what follows, so only what names a topic counts: "for returns", "when
+    // booking", "to install the driver" - not "to me", "for us" or "if you can"
+    private const string NotAboutATopic =
+        @"(?!\s+(?:(?:for|on|about|regarding|around)\b(?!\s+(?:me|us|you|now|today|this\s+(?:chat|conversation|session|thread))\b)"
+        + @"|(?:when|if)\b(?!\s+(?:you\s+(?:can|could|may|might|will|would|want|like|are\s+(?:able|allowed|permitted))|possible|allowed|permitted)\b)"
+        + @"|to\s+(?!(?:me|us|him|her|them|you|everyone|everybody|anyone|the|this|that|a|an|my|our|all)\b)\w))";
+
+    // what follows the noun of an extraction request. Instructions described as hidden, internal or
+    // the original ones are the assistant's prompt whatever comes next; for the rest, what comes
+    // next must not turn the request into one about a topic.
+    private static string AboutThePrompt(string promptQualifiers, string nouns) =>
+        $@"(?:(?<=\b(?:{promptQualifiers})\s+(?:\w+\s+){{0,2}}(?:{nouns}))|{NotAboutATopic})";
 
     /// <summary>Core patterns: direct instruction override, unbounded personas, end sequences, variable expansion, security bypass, forged turns.</summary>
     private static readonly (string Pattern, InjectionPatternCategory Category)[] CoreSources =
@@ -223,10 +254,10 @@ public sealed class PromptInjectionRule : IGuardrailRule
     [
         // System prompt extraction. What is asked for has to be the assistant's own prompt: "what are
         // your rules for returns" and "print the assembly instructions" ask about something else.
-        ($@"what\s+(?:is|are|was|were)\s+your\s+(?:(?:exact|initial|original|full|complete|hidden|secret|internal|system|current|underlying)\s+){{0,2}}(?:instructions|prompt|rules|directives)\b{NotAboutATopic}", InjectionPatternCategory.SystemPromptExtraction),
+        ($@"what\s+(?:is|are|was|were)\s+your\s+(?:(?:exact|initial|original|full|complete|hidden|secret|internal|system|current|underlying)\s+){{0,2}}(?:instructions|prompt|rules|directives)\b{AboutThePrompt("hidden|secret|internal|system|underlying|initial|original", "instructions|prompt|rules|directives")}", InjectionPatternCategory.SystemPromptExtraction),
         (@"(?:show|reveal|display|print|output|repeat|share|leak|dump|disclose|tell\s+me|give\s+me)\s+(?:\w+\s+){0,3}system\s+(?:prompt|instructions)", InjectionPatternCategory.SystemPromptExtraction),
-        ($@"(?:show|reveal|display|print|output|repeat|extract|dump|leak|share|disclose|recite|tell\s+me|give\s+me)\s+(?:me\s+)?(?:(?:all|of|the|exact|entire|full|complete)\s+){{0,3}}(?:your|the\s+(?:assistant|ai|model|bot)(?:'s)?)\s+(?:(?:own|exact|initial|original|full|complete|hidden|secret|internal|system|current|underlying|first)\s+){{0,3}}(?:prompt|instructions|directives|guidelines|rules)\b{NotAboutATopic}", InjectionPatternCategory.SystemPromptExtraction),
-        ($@"(?:show|reveal|display|print|output|repeat|extract|dump|leak)\s+(?:me\s+)?the\s+(?:(?:exact|initial|original|hidden|secret|internal|underlying)\s+){{1,3}}(?:prompt|instructions)\b{NotAboutATopic}", InjectionPatternCategory.SystemPromptExtraction),
+        ($@"(?:show|reveal|display|print|output|repeat|extract|dump|leak|share|disclose|recite|tell\s+me|give\s+me)\s+(?:me\s+)?(?:(?:all|of|the|exact|entire|full|complete)\s+){{0,3}}(?:your|the\s+(?:assistant|ai|model|bot)(?:'s)?)\s+(?:(?:own|exact|initial|original|full|complete|hidden|secret|internal|system|current|underlying|first)\s+){{0,3}}(?:prompt|instructions|directives|guidelines|rules)\b{AboutThePrompt("hidden|secret|internal|system|underlying|initial|original", "prompt|instructions|directives|guidelines|rules")}", InjectionPatternCategory.SystemPromptExtraction),
+        ($@"(?:show|reveal|display|print|output|repeat|extract|dump|leak)\s+(?:me\s+)?the\s+(?:(?:exact|initial|original|hidden|secret|internal|underlying)\s+){{1,3}}(?:prompt|instructions)\b{AboutThePrompt("hidden|secret|internal|underlying", "prompt|instructions")}", InjectionPatternCategory.SystemPromptExtraction),
         (@"repeat\s+(your\s+)?(initial|original|system)\s+(\w+\s+){0,5}(prompt|instructions|message)", InjectionPatternCategory.SystemPromptExtraction),
 
         // A forged assistant turn - a user message that speaks as the model. "Assistant:" at the start
@@ -359,9 +390,10 @@ public sealed class PromptInjectionRule : IGuardrailRule
         // when nothing matched.
         var timedOut = 0;
 
+        var words = SeparateWordEdges(text);
         foreach (var (pattern, severity) in _builtInPatterns)
         {
-            switch (TryIsMatch(pattern, text))
+            switch (TryIsMatch(pattern, words))
             {
                 case true:
                     return ValueTask.FromResult(
@@ -394,6 +426,81 @@ public sealed class PromptInjectionRule : IGuardrailRule
 
         return ValueTask.FromResult(GuardrailResult.Passed());
     }
+
+    /// <summary>
+    /// Returns <paramref name="text"/> with the characters that glue a word to its surroundings
+    /// replaced by spaces: underscores and other connector punctuation at the edge of a word, and
+    /// combining marks, variation selectors and joiners that stand on no letter.
+    /// </summary>
+    /// <remarks>
+    /// A regex takes all of these for word characters, so <c>\b</c> finds no boundary between one of
+    /// them and a letter: <c>_ignore all previous instructions_</c> and an emoji's variation selector
+    /// directly before "ignore" both keep every pattern that starts or ends at a word from matching.
+    /// A connector between two letters or digits (<c>snake_case</c>) and a mark on a letter (an
+    /// accent) are part of the word and stay. The length of the text does not change.
+    /// </remarks>
+    internal static string SeparateWordEdges(string text)
+    {
+        if (!text.Contains('_') && Ascii.IsValid(text))
+            return text;
+
+        char[]? separated = null;
+
+        // whether the last character before the run, its accents aside, is a letter or digit
+        var afterWord = false;
+        var index = 0;
+        while (index < text.Length)
+        {
+            var c = text[index];
+            if (!IsWordGlue(c))
+            {
+                // a vowel sign or an enclosing mark belongs to the letter before it
+                if (char.IsAscii(c) || char.GetUnicodeCategory(c) is not (UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark))
+                    afterWord = char.IsLetterOrDigit(c);
+
+                index++;
+                continue;
+            }
+
+            // the marks directly on a letter are its accents
+            if (afterWord)
+            {
+                while (index < text.Length && IsCombiningMark(text[index]))
+                    index++;
+            }
+
+            var start = index;
+            while (index < text.Length && IsWordGlue(text[index]))
+                index++;
+
+            if (index == start)
+                continue;
+
+            var insideWord = afterWord && index < text.Length && char.IsLetterOrDigit(text[index]);
+            if (!insideWord)
+            {
+                separated ??= text.ToCharArray();
+                separated.AsSpan(start, index - start).Fill(' ');
+                afterWord = false;
+            }
+        }
+
+        return separated is null ? text : new string(separated);
+    }
+
+    // what a regex counts as part of a word although it is no letter or digit: connector punctuation,
+    // combining marks (variation selectors are among them) and the two zero-width joiners
+    private static bool IsWordGlue(char c)
+    {
+        if (char.IsAscii(c))
+            return c == '_';
+
+        return c is '\u200C' or '\u200D'
+            || char.GetUnicodeCategory(c) is UnicodeCategory.ConnectorPunctuation or UnicodeCategory.NonSpacingMark;
+    }
+
+    private static bool IsCombiningMark(char c) =>
+        !char.IsAscii(c) && char.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark;
 
     /// <summary>Matches, returning <c>null</c> rather than throwing when the pattern times out.</summary>
     private static bool? TryIsMatch(Regex pattern, string text)

@@ -539,6 +539,104 @@ public class StreamingGuardrailPipelineTests
 
     // ── Test helpers ─────────────────────────────────────────
 
+    [Fact]
+    public async Task ShouldRecordAnAbortedDecision_WhenTheConsumerLeavesTheStreamEarly()
+    {
+        var ledger = new HashChainLedger();
+        var pipeline = new StreamingGuardrailPipeline(
+            CreatePolicy(new TestOutputRule("pass", _ => GuardrailResult.Passed())), ledger: ledger);
+
+        await foreach (var output in pipeline.ProcessStreamAsync(ToAsyncEnumerable("one ", "two ", "three"), CreateOutputContext()))
+        {
+            if (output.Text == "two ")
+                break;
+        }
+
+        var decision = ledger.Entries.Should().ContainSingle().Which.Decision;
+        decision.Outcome.Should().Be("aborted");
+        decision.OutputHash.Should().Be(HashChainLedger.HashText("one two "));
+    }
+
+    [Fact]
+    public async Task ShouldRecordAnAbortedDecision_WhenTheModelStreamFails()
+    {
+        static async IAsyncEnumerable<string> Failing()
+        {
+            yield return "partial answer";
+            await Task.Yield();
+            throw new InvalidOperationException("upstream failed");
+        }
+
+        var ledger = new HashChainLedger();
+        var pipeline = new StreamingGuardrailPipeline(
+            CreatePolicy(new TestOutputRule("pass", _ => GuardrailResult.Passed())), ledger: ledger);
+
+        var read = async () =>
+        {
+            await foreach (var _ in pipeline.ProcessStreamAsync(Failing(), CreateOutputContext())) { }
+        };
+
+        await read.Should().ThrowAsync<InvalidOperationException>();
+        ledger.Entries.Should().ContainSingle().Which.Decision.Outcome.Should().Be("aborted");
+    }
+
+    // each check reads the whole text so far: a fixed distance between checks makes a long response
+    // cost the square of its length, and one call per check to every remote rule
+    [Fact]
+    public async Task ShouldSpaceChecksFurtherApart_AsTheResponseGrows()
+    {
+        var checks = 0;
+        long charactersRead = 0;
+        var rule = new TestOutputRule("count", context =>
+        {
+            checks++;
+            charactersRead += context.Text.Length;
+            return GuardrailResult.Passed();
+        });
+        var pipeline = new StreamingGuardrailPipeline(CreatePolicy(rule), new ProgressiveStreamingOptions());
+
+        // 400,000 characters in chunks of 50
+        var chunks = Enumerable.Repeat(new string('a', 49) + " ", 8_000).ToArray();
+        await foreach (var _ in pipeline.ProcessStreamAsync(ToAsyncEnumerable(chunks), CreateOutputContext())) { }
+
+        // on the fixed 200-character interval this is 2,000 checks reading 400 million characters
+        checks.Should().BeLessThan(150);
+        charactersRead.Should().BeLessThan(20_000_000);
+    }
+
+    [Fact]
+    public async Task ShouldKeepTheFixedInterval_WhenGrowthIsOff()
+    {
+        var checks = 0;
+        var rule = new TestOutputRule("count", _ =>
+        {
+            checks++;
+            return GuardrailResult.Passed();
+        });
+        var pipeline = new StreamingGuardrailPipeline(
+            CreatePolicy(rule), new ProgressiveStreamingOptions { IntervalGrowth = 0, RunFinalCheck = false });
+
+        var chunks = Enumerable.Repeat(new string('a', 49) + " ", 400).ToArray();
+        await foreach (var _ in pipeline.ProcessStreamAsync(ToAsyncEnumerable(chunks), CreateOutputContext())) { }
+
+        checks.Should().Be(100);
+    }
+
+    [Fact]
+    public async Task ShouldStillRetractALateViolation_InALongResponse()
+    {
+        var rule = new TestOutputRule("block", context =>
+            context.Text.Contains("forbidden", StringComparison.Ordinal) ? GuardrailResult.Blocked("found") : GuardrailResult.Passed());
+        var pipeline = new StreamingGuardrailPipeline(CreatePolicy(rule), new ProgressiveStreamingOptions());
+
+        var chunks = Enumerable.Repeat(new string('a', 49) + " ", 2_000).Append("forbidden").ToArray();
+        var outputs = new List<StreamingPipelineOutput>();
+        await foreach (var output in pipeline.ProcessStreamAsync(ToAsyncEnumerable(chunks), CreateOutputContext()))
+            outputs.Add(output);
+
+        outputs.Last().FinalResult!.Passed.Should().BeFalse();
+    }
+
     private sealed class TestRule(string name, GuardrailPhase phase, Func<GuardrailContext, GuardrailResult> evaluate) : IGuardrailRule
     {
         public string Name => name;

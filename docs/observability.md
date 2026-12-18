@@ -224,7 +224,7 @@ bool intact = ledger.Verify();          // false if any entry was tampered with
 string auditJson = ledger.Export();     // full chain as JSON
 ```
 
-Decisions are recorded for both the buffered pipeline and the progressive **streaming** pipeline (each terminal outcome - passed, blocked mid-stream, or modified - is one entry).
+Decisions are recorded for both the buffered pipeline and the progressive **streaming** pipeline (each terminal outcome - passed, blocked mid-stream, or modified - is one entry). A progressive stream that ends before a verdict was reached - the consumer stopped reading, the model's stream failed, a rule threw - is recorded as `aborted`, with the hash of the text that had been streamed: that text was shown without the end-of-stream check.
 
 ### Verifying a persisted chain
 
@@ -238,7 +238,9 @@ if (!loaded.Verify(out var brokenAtSeq))
 
 A ledger constructed over a JSONL file that already holds entries - as `UseDecisionLedger(path)` does on every process start - continues that chain. It reads only the file's last line, gives its first entry the next sequence number, and links that entry to the last entry's hash. The file therefore stays one chain that `Load` verifies from genesis, while the new ledger holds only the entries appended since (its `Verify()` checks that they link to the persisted tail). If the last line is not an intact entry (an interrupted write, or an edit), the constructor throws `InvalidDataException` naming the file instead of starting a second chain; `Load` throws the same exception, naming the line, for any bad line.
 
-The loaded ledger is verification-only by default. Pass `resumeWriting: true` to keep appending to the same chain with every persisted entry also held in memory. The JSONL directory is created eagerly when the ledger is constructed, so the first append cannot fail on a missing directory.
+The loaded ledger is verification-only by default. Pass `resumeWriting: true` to keep appending to the same chain with every persisted entry also held in memory. A ledger resumed over a file that does not begin with the chain's first entry does not verify: its oldest entries are gone, and nothing vouches for where it now starts. `Verify` also requires the entries to be numbered without gaps.
+
+A ledger file has **one writer**. A ledger that writes a file holds `<file>.lock` for as long as it lives, and a second ledger over the same file - in the same process or another one, as during an overlapping restart or with two replicas on one volume - is refused with an `IOException` instead of forking the chain. Reading the file with `Load(path)` stays possible while it is written. If the file changes in length behind the ledger's back (a rotation, an edit, a writer that bypassed the lock), the ledger stops writing to it rather than cut it back; entries stay in memory and each append reports the failure. The JSONL directory is created eagerly when the ledger is constructed, so the first append cannot fail on a missing directory.
 
 ### Failure isolation
 
@@ -286,4 +288,4 @@ options.UseDecisionLedger("audit/decisions.jsonl", maxInMemoryEntries: 10_000);
 
 ### Privacy
 
-The ledger is **hash-only by default**: it records `InputHash` / `OutputHash` (SHA-256 of the text) but not the raw content. Raw `Input` / `Output` are captured only when content capture is enabled - the same `AgentGuardTelemetry.EnableSensitiveData` flag (env `AGENTGUARD_CAPTURE_CONTENT=true`) that gates span content. There is no separate toggle. When raw content is captured it is also bound into the hash chain, so tampering with the stored `Input` / `Output` (not just their hashes) is detected by `Verify()`.
+The ledger is **hash-only by default**: it records `InputHash` / `OutputHash` but not the raw content. In a ledger created with a key these are keyed hashes (HMAC-SHA-256), which say nothing about the text without the key; `HashChainLedger.HashText(text, key)` computes the same value to look an entry up. In a ledger without a key they are plain SHA-256 of the text: enough to match a known text, but a short or structured text - a phone number, a one-word reply - can be recovered from such a hash by trying candidates, and equal texts from different users hash alike. Use a keyed ledger where that matters. Raw `Input` / `Output` are captured only when content capture is enabled - the same `AgentGuardTelemetry.EnableSensitiveData` flag (env `AGENTGUARD_CAPTURE_CONTENT=true`) that gates span content. There is no separate toggle. When raw content is captured it is also bound into the hash chain, so tampering with the stored `Input` / `Output` (not just their hashes) is detected by `Verify()`.

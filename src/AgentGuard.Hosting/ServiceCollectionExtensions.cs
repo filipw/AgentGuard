@@ -93,7 +93,17 @@ internal sealed partial class AgentGuardFactory : IAgentGuardFactory
     private readonly IGuardrailPolicy _defaultPolicy;
 
     public AgentGuardFactory(AgentGuardOptions options)
+        : this(options, loggerFactory: null)
     {
+    }
+
+    /// <summary>Builds the policies configured in code.</summary>
+    /// <param name="options">The policies.</param>
+    /// <param name="loggerFactory">Where to say that a policy has no rules; nothing is said without one.</param>
+    public AgentGuardFactory(AgentGuardOptions options, ILoggerFactory? loggerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
         if (options.DefaultPolicyConfigurator is not null)
         {
             var b = new GuardrailPolicyBuilder("default");
@@ -108,7 +118,27 @@ internal sealed partial class AgentGuardFactory : IAgentGuardFactory
             cfg(b);
             _policies[name] = b.Build();
         }
+
+        // an application may run without guardrails, but not without being told: registering only
+        // named policies leaves the default - the one the injected GuardrailPipeline enforces - empty
+        if (loggerFactory is null)
+            return;
+
+        var logger = loggerFactory.CreateLogger<AgentGuardFactory>();
+        if (_defaultPolicy.Rules.Count == 0)
+            LogCodePolicyWithoutRules(logger, "default policy", "AgentGuardOptions.DefaultPolicy");
+
+        foreach (var (name, policy) in _policies)
+        {
+            if (policy.Rules.Count == 0)
+                LogCodePolicyWithoutRules(logger, $"policy '{name}'", $"AgentGuardOptions.AddPolicy(\"{name}\", ...)");
+        }
     }
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "The AgentGuard {Policy} has no rules and lets every message through: none were added with {Method}.")]
+    private static partial void LogCodePolicyWithoutRules(ILogger logger, string policy, string method);
 
     /// <param name="config">The configuration that was read.</param>
     /// <param name="serviceProvider">Resolves what the configured rules depend on, and the logger.</param>
@@ -187,7 +217,7 @@ public static class ServiceCollectionExtensions
         // AgentGuardConfiguration is not registered. Register one for any other reason and the
         // code-based policies would silently vanish.
         services.AddSingleton<IAgentGuardFactory>(sp =>
-            new AgentGuardFactory(sp.GetRequiredService<AgentGuardOptions>()));
+            new AgentGuardFactory(sp.GetRequiredService<AgentGuardOptions>(), sp.GetService<ILoggerFactory>()));
         if (options.Ledger is not null)
             services.AddSingleton(options.Ledger);
         services.AddSingleton(sp =>

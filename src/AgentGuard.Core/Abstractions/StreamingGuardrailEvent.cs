@@ -45,6 +45,11 @@ public sealed class StreamingGuardrailEvent
     /// <summary>
     /// The guardrail result that triggered this event.
     /// </summary>
+    /// <remarks>
+    /// For the application's own handling of the event. The result names the rule that fired and
+    /// carries its metadata, which for a judge-model rule can quote the judged text: decide what of it,
+    /// if anything, your UI protocol passes on to the end user rather than serializing the event whole.
+    /// </remarks>
     public GuardrailResult? GuardrailResult { get; }
 
     /// <summary>

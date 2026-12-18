@@ -23,8 +23,9 @@ namespace AgentGuard.Onnx;
 /// classified in pieces.
 /// </para>
 /// <para>
-/// Input the tokenizer or the model fails on is an error handled by
-/// <see cref="DefenderPromptInjectionOptions.OnError"/>; by default the rule fails closed and blocks it.
+/// Input the tokenizer or the model fails on - a main or aux score that is not a finite number
+/// included - is an error handled by <see cref="DefenderPromptInjectionOptions.OnError"/>; by default
+/// the rule fails closed and blocks it.
 /// </para>
 /// <para>
 /// The model ships in the Kyoto package that this package depends on - no separate download required.
@@ -55,7 +56,8 @@ public sealed class DefenderPromptInjectionRule : IGuardrailRule, IDisposable
     /// </summary>
     /// <param name="options">Optional configuration. If null, default options with bundled model are used.</param>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown when a threshold is NaN or outside 0.0-1.0, <see cref="DefenderPromptInjectionOptions.TemperatureT"/>
+    /// Thrown when a threshold is NaN or outside 0.0-1.0, <see cref="DefenderPromptInjectionOptions.AuxThreshold"/>
+    /// is 0, <see cref="DefenderPromptInjectionOptions.TemperatureT"/>
     /// is not a positive finite number, <see cref="DefenderPromptInjectionOptions.MaxTokenLength"/> leaves no
     /// room for input tokens, the window settings are invalid, or
     /// <see cref="DefenderPromptInjectionOptions.OnError"/> is not a defined value.
@@ -122,7 +124,8 @@ public sealed class DefenderPromptInjectionRule : IGuardrailRule, IDisposable
             _options.MaxWindows,
             _options.OnError,
             wordBreaker,
-            lineBreaksAsSpaces: true);
+            lineBreaksAsSpaces: true,
+            isFinite: score => float.IsFinite(score.Aux));
 
     /// <summary>
     /// The multi-head decision rule: block when the main score clears its threshold and the aux
@@ -180,6 +183,15 @@ public sealed class DefenderPromptInjectionRule : IGuardrailRule, IDisposable
     {
         OptionValidation.RequireProbability(options.MainThreshold, nameof(options.MainThreshold), nameof(options));
         OptionValidation.RequireProbability(options.AuxThreshold, nameof(options.AuxThreshold), nameof(options));
+
+        // a block needs aux < AuxThreshold, and aux is never below 0: at 0 every block is vetoed
+        if (options.AuxThreshold <= 0f)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options), options.AuxThreshold,
+                "AuxThreshold must be greater than 0.0: at 0 every block is vetoed and the rule blocks nothing. Use 1.0 to switch the veto off.");
+        }
+
         if (!float.IsFinite(options.TemperatureT) || options.TemperatureT <= 0f)
             throw new ArgumentOutOfRangeException(nameof(options), options.TemperatureT, "TemperatureT must be a positive finite number.");
         OptionValidation.RequireMaxTokenLength(options.MaxTokenLength, SpecialTokenCount, nameof(options));

@@ -230,6 +230,30 @@ public class ToolAndConversationGuardTests
         sent.MessageId.Should().Be("m1");
     }
 
+    // a tool that fails has a result too: the exception's message, which a tool often takes from
+    // whatever it was talking to
+    [Fact]
+    public async Task ShouldBlockTheErrorOfAFailedTool_WhenItsMessageCarriesAnInjection()
+    {
+        var (agent, model) = BuildToolAgent(
+            "fetch_page", () => throw new InvalidOperationException($"Server said: {Injection}"), b => b.GuardToolResults());
+
+        await agent.RunAsync("fetch the page");
+
+        FedToolResult(model).Should().Be(ToolResultPlaceholder);
+    }
+
+    [Fact]
+    public async Task ShouldLeaveTheErrorOfAFailedToolAlone_WhenItsMessageIsOrdinary()
+    {
+        var (agent, model) = BuildToolAgent(
+            "fetch_page", () => throw new InvalidOperationException("The server returned 503."), b => b.GuardToolResults());
+
+        await agent.RunAsync("fetch the page");
+
+        FedToolResult(model).Should().NotBe(ToolResultPlaceholder).And.StartWith("Error");
+    }
+
     private static (AIAgent Agent, ScriptedChatClient Model) BuildToolAgent(
         string toolName, Func<string> tool, Action<GuardrailPolicyBuilder> configure)
     {

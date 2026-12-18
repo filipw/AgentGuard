@@ -94,6 +94,18 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
     private string _lastTrimmedHash = string.Empty;
     private bool _disposed;
 
+    // held for the life of a ledger that writes a file: one writer per file
+    private readonly FileStream? _writerLock;
+
+    // whether this ledger's own last write failed, which is the only way part of a line gets left behind
+    private bool _lastWriteFailed;
+
+    // set when the file changed under this ledger; nothing more is written to it
+    private bool _fileChangedOutside;
+
+    // a ledger loaded to resume a file that does not start at the chain's first entry
+    private bool _startsMidChain;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -202,6 +214,21 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
             Directory.CreateDirectory(dir);
         }
 
+        // two ledgers appending to one file would each take the other's lines for a failed write of
+        // their own and fork the chain, so the second one is refused. A lock file rather than a lock on
+        // the ledger itself: that one stays open to readers.
+        try
+        {
+            _writerLock = new FileStream(
+                _jsonlPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.DeleteOnClose);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException(
+                $"Ledger file '{_jsonlPath}' is already being written by another ledger, in this process or another one. " +
+                "A ledger file has one writer; open it with HashChainLedger.Load to read it.", ex);
+        }
+
         var endsMidLine = false;
         if (File.Exists(_jsonlPath))
         {
@@ -262,6 +289,7 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
             }
 
             _file.Dispose();
+            _writerLock?.Dispose();
         }
     }
 
@@ -278,6 +306,17 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
     public void Append(GuardrailDecision decision)
     {
         ArgumentNullException.ThrowIfNull(decision);
+
+        // under a key the text hashes are keyed too: a plain hash of a short or guessable text - a
+        // phone number, a yes - can be reversed by trying candidates, and links equal texts across users
+        if (_key is not null)
+        {
+            decision = decision with
+            {
+                InputHash = KeyedTextHash(decision.InputHash, _key),
+                OutputHash = KeyedTextHash(decision.OutputHash, _key)
+            };
+        }
 
         GuardrailLedgerEntry entry;
         lock (_appendLock)
@@ -340,17 +379,36 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
     {
         while (_unwritten.TryPeek(out var line))
         {
-            // a failed write can leave part of a line behind; take it off before writing again
-            if (_file!.Length != _writtenLength)
-                _file.SetLength(_writtenLength);
+            if (_fileChangedOutside)
+                throw new IOException(FileChangedOutside);
 
+            if (_file!.Length != _writtenLength)
+            {
+                // only a failed write of this ledger's own leaves part of a line behind, to be taken
+                // off before writing again. Any other difference is someone else's doing - another
+                // writer, a rotation, an edit - and cutting the file back would destroy their lines
+                if (!_lastWriteFailed)
+                {
+                    _fileChangedOutside = true;
+                    throw new IOException(FileChangedOutside);
+                }
+
+                _file.SetLength(_writtenLength);
+            }
+
+            _lastWriteFailed = true;
             _file.Write(line, 0, line.Length);
             _file.Flush();
+            _lastWriteFailed = false;
 
             _writtenLength += line.Length;
             _unwritten.Dequeue();
         }
     }
+
+    private const string FileChangedOutside =
+        "The ledger file changed in length outside this ledger (another writer, a rotation or an edit). " +
+        "Nothing more is written to it; entries stay in memory.";
 
     /// <summary>
     /// A snapshot of the entries held in memory, in chain order. It starts mid-chain when older
@@ -382,6 +440,14 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
     {
         lock (_entriesLock)
         {
+            // a file that was loaded whole and does not begin with the chain's first entry has lost
+            // its oldest entries: there is nothing to check its first entry's link against
+            if (_startsMidChain && _entries.Count > 0)
+            {
+                brokenAtSeq = _entries[0].Seq;
+                return false;
+            }
+
             // a window that starts mid-chain links to the entry before it rather than to genesis
             var expectedFirstPreviousHash = _trimmed == 0 ? string.Empty : _lastTrimmedHash;
             return VerifyChain(_entries, expectedFirstPreviousHash, _key, out brokenAtSeq);
@@ -443,7 +509,13 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
             var entry = entries[i];
             var expectedPreviousHash = i == 0 ? expectedFirstPreviousHash : entries[i - 1].Hash;
 
-            if ((expectedPreviousHash is not null && !StringsEqual(entry.PreviousHash, expectedPreviousHash))
+            // numbered without gaps, and from zero where the chain's first entry is expected
+            var numberedInOrder = i == 0
+                ? expectedFirstPreviousHash is not { Length: 0 } || entry.Seq == 0
+                : entry.Seq == entries[i - 1].Seq + 1;
+
+            if (!numberedInOrder
+                || (expectedPreviousHash is not null && !StringsEqual(entry.PreviousHash, expectedPreviousHash))
                 || !HashMatches(entry, key))
             {
                 brokenAtSeq = entry.Seq;
@@ -515,6 +587,7 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
         {
             ledger._trimmed = entries[0].Seq;
             ledger._lastTrimmedHash = entries[0].PreviousHash;
+            ledger._startsMidChain = entries[0].Seq != 0;
         }
 
         return ledger;
@@ -668,7 +741,23 @@ public sealed class HashChainLedger : IGuardrailLedger, IDisposable
         sb.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value).Append('|');
     }
 
-    /// <summary>Computes the SHA-256 (hex) of a text value, for input/output hashes.</summary>
+    /// <summary>
+    /// Computes the SHA-256 (hex) of a text value: the input and output hashes of a ledger without a
+    /// key. Such a hash identifies a text to anyone who can guess it, so a short or structured text (a
+    /// phone number, a one-word reply) can be recovered from it by trying candidates.
+    /// </summary>
     public static string HashText(string text) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    /// <summary>
+    /// Computes the input and output hash a ledger created with <paramref name="key"/> records for
+    /// <paramref name="text"/>, for looking an entry up by its text. Without the key the hash says
+    /// nothing about the text.
+    /// </summary>
+    /// <param name="text">The text.</param>
+    /// <param name="key">The ledger's HMAC key.</param>
+    public static string HashText(string text, byte[] key) => KeyedTextHash(HashText(text), ValidKey(key));
+
+    private static string KeyedTextHash(string textHash, byte[] key) =>
+        Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("text-hash:" + textHash)));
 }

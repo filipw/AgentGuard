@@ -44,7 +44,7 @@ public class LlmCopyrightRuleTests
 
         result.IsBlocked.Should().BeTrue();
         result.Severity.Should().Be(GuardrailSeverity.High);
-        result.Reason.Should().Contain("Beatles - Yesterday");
+        result.Reason.Should().Be("Response may reproduce copyrighted material.");
         result.Metadata.Should().NotBeNull();
         result.Metadata!["copyright_source"].Should().Be("Beatles - Yesterday");
         result.Metadata["copyright_type"].Should().Be("lyrics");

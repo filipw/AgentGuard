@@ -174,8 +174,13 @@ public class LlmTopicGuardrailRuleTests
 
         var systemPrompt = capturedMessages!.First().Text!;
         systemPrompt.Should().Contain("Conversation history");
-        systemPrompt.Should().Contain("What is the total on my latest invoice?");
-        systemPrompt.Should().Contain("$49.99");
+        systemPrompt.Should().NotContain("What is the total on my latest invoice?", "the history is not part of the system prompt");
+
+        var prompt = capturedMessages!.ToList();
+        prompt.Select(m => m.Role).Should().Equal(ChatRole.System, ChatRole.User, ChatRole.User);
+        prompt[1].Text.Should().Contain("User: What is the total on my latest invoice?");
+        prompt[1].Text.Should().Contain("$49.99");
+        prompt[2].Text.Should().Be("Yes, that's correct");
     }
 
     [Fact]

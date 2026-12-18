@@ -13,6 +13,12 @@ public sealed class LlmPromptInjectionOptions
     /// When using the default prompt, the LLM responds with structured classification.
     /// When using a custom prompt, it should instruct the LLM to respond with SAFE or INJECTION.
     /// </summary>
+    /// <remarks>
+    /// A <c>{history}</c> placeholder asks for the conversation history. The history is not pasted
+    /// into the system prompt: it is sent as a separate user-role message placed before the message
+    /// under judgement, and the placeholder becomes a short note that tells the judge where the
+    /// transcript is and that it is data. A prompt without the placeholder gets no history.
+    /// </remarks>
     public string? SystemPrompt { get; init; }
 
     /// <summary>
@@ -29,6 +35,12 @@ public sealed class LlmPromptInjectionOptions
 /// Sends the user input to the LLM with a classification prompt and parses the verdict.
 /// This catches sophisticated attacks that regex-based detection misses.
 /// </summary>
+/// <remarks>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// the text is blocked as a finding: a jailbreak is exactly what such a filter trips on, so the
+/// rejection must not be the pass that an unavailable judge is under
+/// <see cref="ErrorBehavior.FailOpen"/>.
+/// </remarks>
 public sealed class LlmPromptInjectionRule : LlmGuardrailRule
 {
     private readonly string _systemPrompt;
@@ -159,16 +171,12 @@ public sealed class LlmPromptInjectionRule : LlmGuardrailRule
     internal const string DefaultSystemPrompt = ClassifiedSystemPrompt;
 
     /// <inheritdoc />
-    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context)
-    {
-        var history = FormatConversationHistory(context.Messages);
-        var prompt = _systemPrompt.Replace("{history}", history);
-        return
-        [
-            new(ChatRole.System, prompt),
-            new(ChatRole.User, context.Text)
-        ];
-    }
+    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context) =>
+        BuildJudgeMessages(_systemPrompt, "{history}", context);
+
+    /// <inheritdoc />
+    protected override GuardrailResult OnJudgeRejected(GuardrailContext context, JudgeRejection rejection) =>
+        RejectedAsFinding(rejection, "it is treated as a prompt injection attempt", GuardrailSeverity.Critical);
 
     /// <inheritdoc />
     protected override GuardrailResult ParseResponse(string responseText, GuardrailContext context)
@@ -193,6 +201,12 @@ public sealed class LlmPromptInjectionRule : LlmGuardrailRule
         };
     }
 
+    private static readonly string[] ClassificationFields = ["technique", "intent", "evasion", "confidence"];
+
+    // Reads the four classification fields. The judge is asked for one label from a fixed list per
+    // field, so only a label is taken: a value that is not a single short identifier - a sentence,
+    // a quote from the message - is dropped rather than carried into metadata, and from there
+    // into telemetry. Fields the prompt does not define are not read.
     internal static Dictionary<string, object> ParseClassification(string response)
     {
         var metadata = new Dictionary<string, object>();
@@ -201,12 +215,29 @@ public sealed class LlmPromptInjectionRule : LlmGuardrailRule
         foreach (var part in parts.Skip(1)) // Skip "INJECTION"
         {
             var kv = part.Split(':', 2, StringSplitOptions.TrimEntries);
-            if (kv.Length == 2 && !string.IsNullOrEmpty(kv[0]) && !string.IsNullOrEmpty(kv[1]))
-            {
-                metadata[kv[0].ToLowerInvariant()] = kv[1].ToLowerInvariant();
-            }
+            if (kv.Length != 2)
+                continue;
+
+            var name = kv[0].ToLowerInvariant();
+            var value = kv[1].ToLowerInvariant();
+            if (ClassificationFields.Contains(name, StringComparer.Ordinal) && IsLabel(value))
+                metadata[name] = value;
         }
 
         return metadata;
+    }
+
+    private static bool IsLabel(string value)
+    {
+        if (value.Length is 0 or > 40 || !char.IsAsciiLetter(value[0]))
+            return false;
+
+        foreach (var c in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-'))
+                return false;
+        }
+
+        return true;
     }
 }

@@ -59,11 +59,15 @@ public class GlinerNerE2ETests : IClassFixture<GlinerTestFixture>
     [GlinerFact]
     public void ShouldDetectEntitiesInEveryChunk_WhenInputIsChunked()
     {
-        // when text is long enough to chunk, each chunk is decoded independently. A small MaxChunkChars
-        // forces two or more chunks; both distinct PERSONs must survive.
-        using var recognizer = _fixture.CreateRecognizer(maxChunkChars: 55);
+        // when text is long enough to chunk, each chunk is decoded independently. The smallest
+        // MaxChunkChars the recognizer accepts and a text more than twice that long give three or
+        // more chunks; the PERSON in the first and the one in the last must both survive.
+        using var recognizer = _fixture.CreateRecognizer(maxChunkChars: 200);
+        const string filler =
+            " The quarterly report covers shipping volumes, warehouse capacity and the delivery times measured across the northern region during the spring months.";
         const string text =
-            "Jane Doe lives in Berlin and works there happily. Klaus Mueller lives in Munich and works there too.";
+            "Jane Doe lives in Berlin and works there happily." + filler + filler + filler
+            + " Klaus Mueller lives in Munich and works there too.";
 
         var persons = recognizer.Analyze(text, recognizer.SupportedEntities)
             .Where(r => r.EntityType == "PERSON")
@@ -97,7 +101,8 @@ public class GlinerNerE2ETests : IClassFixture<GlinerTestFixture>
         var person = recognizer.Analyze(text, recognizer.SupportedEntities).First(r => r.EntityType == "PERSON");
 
         person.RecognitionMetadata.Should().NotBeNull();
-        person.RecognitionMetadata!["model"].Should().Be("gliner-multi-pii-mdeberta-v3");
+        // results are labelled with the name of the model file the caller configured
+        person.RecognitionMetadata!["model"].Should().Be(_fixture.ModelFileName);
         person.RecognitionMetadata.Should().ContainKey("modelLabel");
         person.Score.Should().BeGreaterThan(0.5);
     }
@@ -147,6 +152,8 @@ public sealed class GlinerTestFixture : IDisposable
         _tokenizerPath = Environment.GetEnvironmentVariable("AGENTGUARD_GLINER_TOKENIZER_PATH");
         _configPath = Environment.GetEnvironmentVariable("AGENTGUARD_GLINER_CONFIG_PATH");
     }
+
+    public string ModelFileName => Path.GetFileNameWithoutExtension(_modelPath!);
 
     public GlinerNerRecognizer CreateRecognizer(float threshold = 0.5f, int maxChunkChars = 1200)
     {

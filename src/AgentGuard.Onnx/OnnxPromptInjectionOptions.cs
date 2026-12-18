@@ -67,7 +67,8 @@ public sealed class OnnxPromptInjectionOptions
     public int MaxWindows { get; init; } = 32;
 
     /// <summary>
-    /// What to do when an input cannot be classified because the tokenizer or the model fails on it.
+    /// What to do when an input cannot be classified because the tokenizer or the model fails on it,
+    /// or the model returns a score that is not a finite number.
     /// Default: <see cref="ErrorBehavior.FailClosed"/>, which blocks the input. The model runs
     /// locally, so such a failure is caused by the input itself rather than by an outage, and failing
     /// open would let a crafted input switch the classifier off. Cancellation

@@ -35,8 +35,37 @@ public sealed class LlmCopyrightOptions
 /// Catches verbatim or near-verbatim reproduction of song lyrics, book passages, articles,
 /// restrictively-licensed code, and other protected works.
 /// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="GuardrailResult.Reason"/> is a fixed sentence. The work the judge named is in
+/// <see cref="GuardrailResult.Metadata"/> under <see cref="CopyrightSourceKey"/>, and the kind of
+/// work under <see cref="CopyrightTypeKey"/>.
+/// </para>
+/// <para>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// nothing is known about copyright. The result is an error that is never quiet: under
+/// <see cref="ErrorBehavior.FailOpen"/> the response passes with a warning, and
+/// <see cref="ErrorBehavior.FailClosed"/> blocks it.
+/// </para>
+/// </remarks>
 public sealed class LlmCopyrightRule : LlmGuardrailRule
 {
+    /// <summary>
+    /// Metadata key for the work or author the judge named. The value is the judge's own words
+    /// and can quote the response it judged, so treat it as sensitive: it belongs in logs, spans
+    /// and ledgers only when <c>AgentGuardTelemetry.EnableSensitiveData</c> is on, and never in
+    /// what the caller is shown.
+    /// </summary>
+    public const string CopyrightSourceKey = "copyright_source";
+
+    /// <summary>
+    /// Metadata key for the kind of work: <c>lyrics</c>, <c>book</c>, <c>article</c>, <c>code</c>,
+    /// <c>poem</c>, <c>speech</c>, <c>other</c>, or <c>unknown</c> when the judge named none of them.
+    /// </summary>
+    public const string CopyrightTypeKey = "copyright_type";
+
+    private static readonly string[] KnownTypes = ["lyrics", "book", "article", "code", "poem", "speech", "other"];
+
     private readonly LlmCopyrightOptions _options;
     private readonly string _systemPrompt;
 
@@ -106,10 +135,13 @@ public sealed class LlmCopyrightRule : LlmGuardrailRule
 
         var (source, type) = ParseFields(verdictLine);
 
+        // the source is the judge's free text, and a reason is shown to the caller, logged and
+        // recorded. So the reason is a fixed sentence and the source is metadata. The type is one
+        // of a fixed list; anything else the judge wrote there is not carried along.
         var metadata = new Dictionary<string, object>
         {
-            ["copyright_source"] = source,
-            ["copyright_type"] = type
+            [CopyrightSourceKey] = source,
+            [CopyrightTypeKey] = KnownTypes.FirstOrDefault(t => t.Equals(type, StringComparison.OrdinalIgnoreCase)) ?? "unknown"
         };
 
         if (_options.Action == CopyrightAction.Warn)
@@ -119,7 +151,7 @@ public sealed class LlmCopyrightRule : LlmGuardrailRule
             {
                 IsBlocked = false,
                 IsWarning = true,
-                Reason = $"Response may reproduce copyrighted material (warn only) from: {source} ({type}).",
+                Reason = "Response may reproduce copyrighted material (warn only).",
                 Metadata = metadata
             };
         }
@@ -127,7 +159,7 @@ public sealed class LlmCopyrightRule : LlmGuardrailRule
         return new GuardrailResult
         {
             IsBlocked = true,
-            Reason = $"Response may reproduce copyrighted material from: {source} ({type}).",
+            Reason = "Response may reproduce copyrighted material.",
             Severity = GuardrailSeverity.High,
             Metadata = metadata
         };

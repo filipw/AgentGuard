@@ -21,8 +21,13 @@ namespace AgentGuard.AgentFramework;
 /// <summary>
 /// Extension methods for integrating AgentGuard guardrails into the Microsoft Agent Framework pipeline.
 /// </summary>
-public static class AgentGuardMiddlewareExtensions
+public static partial class AgentGuardMiddlewareExtensions
 {
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "The guardrail policy has tool rules, but agent '{Agent}' exposes no FunctionInvokingChatClient, so tool calls are not checked before they run and tool results not before the model reads them; they are checked in the finished response only.")]
+    private static partial void LogNoFunctionInvocation(ILogger logger, string agent);
+
     /// <summary>
     /// Well-known key used in <see cref="AgentResponseUpdate.AdditionalProperties"/>
     /// to carry <see cref="StreamingGuardrailEvent"/> instances during progressive streaming.
@@ -187,7 +192,12 @@ public static class AgentGuardMiddlewareExtensions
         return builder.Use((innerAgent, services) =>
         {
             if (innerAgent.GetService<FunctionInvokingChatClient>() is null)
+            {
+                // nothing to hook into: the policy's tool rules then see a call or a result only in the
+                // finished response, after the tool has run and the model has read what it returned
+                LogNoFunctionInvocation(logger ?? NullLogger<GuardrailPipeline>.Instance, innerAgent.Name ?? innerAgent.GetType().Name);
                 return innerAgent;
+            }
 
             var pipelines = ToolRulePipelines.Create(
                 policy,
@@ -226,7 +236,19 @@ public static class AgentGuardMiddlewareExtensions
         var response = await inner.RunAsync(input.Result.Messages, session, options, ct);
 
         var responseMessages = response.Messages as IReadOnlyList<ChatMessage> ?? [.. response.Messages];
-        var output = await RunOutputGuardrails(guard, policy, responseMessages, conversation, inner.Name, ct);
+
+        Verdict output;
+        try
+        {
+            output = await RunOutputGuardrails(guard, policy, responseMessages, conversation, inner.Name, ct);
+        }
+        catch
+        {
+            // the agent saved the response before returning it; with no verdict it can't stay saved
+            SessionHistoryRewriter.WithholdSavedResponse(
+                inner, session, (response.RawRepresentation as ChatResponse)?.ConversationId, responseMessages, matchByReference: true);
+            throw;
+        }
 
         AgentResponse guarded;
         if (output.Result.IsBlocked)
@@ -460,7 +482,17 @@ public static class AgentGuardMiddlewareExtensions
         var response = agentResponse.AsChatResponse();
         var saved = response.Messages as IReadOnlyList<ChatMessage> ?? [.. response.Messages];
 
-        var output = await RunOutputGuardrails(guard, policy, saved, conversation, innerAgent.Name, ct);
+        Verdict output;
+        try
+        {
+            output = await RunOutputGuardrails(guard, policy, saved, conversation, innerAgent.Name, ct);
+        }
+        catch
+        {
+            // the agent saved the response when its stream ended; with no verdict it can't stay saved
+            SessionHistoryRewriter.WithholdSavedResponse(innerAgent, session, response.ConversationId, saved, matchByReference: false);
+            throw;
+        }
 
         if (output.Result.IsBlocked)
         {
@@ -525,6 +557,22 @@ public static class AgentGuardMiddlewareExtensions
         StreamingFinalResult? final = null;
         var shownLength = 0;
 
+        // The agent saves the response when its stream ends, which is before the end-of-stream check
+        // and the check of what was held back. A stream left between the two without a verdict - a
+        // rule threw, the caller cancelled or stopped reading - would leave an answer nobody judged
+        // in the session's history for the model to read back on the next turn.
+        var settled = false;
+        using var unsettled = new OnDispose(() =>
+        {
+            if (settled || !upstream.Completed)
+                return;
+
+            var unjudged = upstream.All.ToAgentResponse().AsChatResponse();
+            SessionHistoryRewriter.WithholdSavedResponse(
+                innerAgent, session, unjudged.ConversationId,
+                unjudged.Messages as IReadOnlyList<ChatMessage> ?? [.. unjudged.Messages], matchByReference: false);
+        });
+
         await foreach (var output in streamingPipeline.ProcessStreamAsync(textStream, outputContext, policy.ViolationHandler, ct))
         {
             switch (output.Type)
@@ -554,6 +602,7 @@ public static class AgentGuardMiddlewareExtensions
         if (final is { IsBlocked: true })
         {
             // the retraction already replaced the text; what was held back goes with it
+            settled = true;
             outcome.Blocked(final.BlockingResult);
             SessionHistoryRewriter.ReplaceSavedResponse(
                 innerAgent, session, response.ConversationId, saved,
@@ -568,6 +617,7 @@ public static class AgentGuardMiddlewareExtensions
         {
             var msg = await policy.ViolationHandler.HandleViolationAsync(result.BlockingResult!, result.BlockingContext!, ct);
 
+            settled = true;
             outcome.Blocked(result.BlockingResult);
             SessionHistoryRewriter.ReplaceSavedResponse(
                 innerAgent, session, response.ConversationId, saved,
@@ -577,6 +627,8 @@ public static class AgentGuardMiddlewareExtensions
             yield return EventUpdate(StreamingGuardrailEvent.Replace(msg, result.BlockingResult!, shownLength), upstream.Current);
             yield break;
         }
+
+        settled = true;
 
         var rewrittenText = final is { WasModified: true } ? final.ReplacementText : null;
         if (rewrittenText is not null || result.WasModified)
@@ -681,11 +733,19 @@ public static class AgentGuardMiddlewareExtensions
         }
     }
 
+    private sealed class OnDispose(Action action) : IDisposable
+    {
+        public void Dispose() => action();
+    }
+
     // splits the upstream stream: its text goes to the streaming pipeline as it arrives, everything
     // else waits in Held until the stream has passed its final check
     private sealed class ProgressiveUpstream
     {
         public List<AgentResponseUpdate> All { get; } = [];
+
+        // whether the agent's stream ran to its end, which is when the agent saves the response
+        public bool Completed { get; private set; }
 
         public List<AgentResponseUpdate> Held { get; } = [];
 
@@ -716,6 +776,8 @@ public static class AgentGuardMiddlewareExtensions
 
                 yield return text;
             }
+
+            Completed = true;
         }
     }
 }

@@ -340,7 +340,7 @@ public class ToolCallGuardrailRuleDetectionTests
 
     [Theory]
     [InlineData("https://example.com/a;b,c@d")]
-    [InlineData("https://user:pass@example.com/")]
+    [InlineData("https://user@example.com/")]
     [InlineData("note: the meeting moved to 3pm")]
     [InlineData("mailto:bob@example.com")]
     public async Task ShouldPass_WhenUserinfoCharactersAppearAroundAPublicHost(string url)

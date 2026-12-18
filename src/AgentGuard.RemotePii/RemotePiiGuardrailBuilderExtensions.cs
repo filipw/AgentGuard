@@ -26,11 +26,18 @@ public static class RemotePiiGuardrailBuilderExtensions
     /// That is the inherent tradeoff of out-of-process detection - see docs/remote-pii.md.
     /// </para>
     /// <para>
-    /// A failed remote call (unreachable endpoint, failure status, timeout) is never a clean result.
-    /// With <see cref="RemotePiiOptions.FailOpen"/> on (the default) the text continues with what the
-    /// local recognizers found redacted, and the rule's result has
-    /// <see cref="GuardrailResult.IsError"/> set, so the pipeline logs and records that the remote
-    /// entities were not checked. With it off the rule blocks the text with an error result.
+    /// A failed remote call is never a clean result. By default (<see cref="RemotePiiOptions.FailOpen"/>
+    /// off) the rule blocks the text with an error result when the detector cannot be reached, answers
+    /// with a failure status, times out or returns something malformed, after the client has retried a
+    /// transient failure <see cref="RemotePiiOptions.MaxRetries"/> times. With <c>FailOpen</c> on, a
+    /// transient failure (429, 5xx, network, timeout) lets the text continue with what the local
+    /// recognizers found redacted, and the rule's result has <see cref="GuardrailResult.IsError"/> set,
+    /// so the pipeline logs and records that the remote entities were not checked. A failure that is
+    /// not transient - a 401/403/404, a rejected document, a malformed answer - is thrown to the caller
+    /// even then: it will not go away, and is a misconfiguration to fix rather than an outage to ride out.
+    /// </para>
+    /// <para>
+    /// The policy owns the client this overload creates and disposes it with the rule.
     /// </para>
     /// </summary>
     /// <param name="builder">The policy builder.</param>
@@ -52,13 +59,15 @@ public static class RemotePiiGuardrailBuilderExtensions
 
         // the options are checked before a client, and the HttpClient it owns, exists to be leaked
         var prepared = Prepare(remoteOptions);
-        return AddRule(builder, new HttpPiiDetectionClient(prepared), prepared, piiOptions);
+        var client = new HttpPiiDetectionClient(prepared);
+        return AddRule(builder, client, prepared, piiOptions, ownedClient: client);
     }
 
     /// <summary>
     /// Adds PII redaction (order 20) augmented with an out-of-process detector, using an existing
     /// <see cref="HttpClient"/> (e.g. from <c>IHttpClientFactory</c>) so retries, timeouts, and other
-    /// HTTP pipeline behavior are configured through the standard .NET mechanisms.
+    /// HTTP pipeline behavior are configured through the standard .NET mechanisms. The
+    /// <paramref name="httpClient"/> stays the caller's: disposing the policy does not dispose it.
     /// </summary>
     /// <param name="builder">The policy builder.</param>
     /// <param name="httpClient">Pre-configured HttpClient instance.</param>
@@ -76,13 +85,16 @@ public static class RemotePiiGuardrailBuilderExtensions
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(remoteOptions);
 
+        // the detection client is created here and is the rule's; it leaves the HttpClient it was given alone
         var prepared = Prepare(remoteOptions);
-        return AddRule(builder, new HttpPiiDetectionClient(httpClient, prepared), prepared, piiOptions);
+        var client = new HttpPiiDetectionClient(httpClient, prepared);
+        return AddRule(builder, client, prepared, piiOptions, ownedClient: client);
     }
 
     /// <summary>
     /// Adds PII redaction (order 20) augmented with a custom <see cref="IPiiDetectionClient"/> -
     /// the full escape hatch for a transport other than the built-in <see cref="HttpPiiDetectionClient"/>.
+    /// The <paramref name="client"/> stays the caller's: disposing the policy does not dispose it.
     /// </summary>
     /// <param name="builder">The policy builder.</param>
     /// <param name="client">The remote detection client to delegate to.</param>
@@ -100,28 +112,43 @@ public static class RemotePiiGuardrailBuilderExtensions
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(remoteOptions);
 
-        return AddRule(builder, client, Prepare(remoteOptions), piiOptions);
+        return AddRule(builder, client, Prepare(remoteOptions), piiOptions, ownedClient: null);
     }
 
     private static GuardrailPolicyBuilder AddRule(
-        GuardrailPolicyBuilder builder, IPiiDetectionClient client, RemotePiiOptions remoteOptions, PiiOptions? piiOptions)
+        GuardrailPolicyBuilder builder,
+        IPiiDetectionClient client,
+        RemotePiiOptions remoteOptions,
+        PiiOptions? piiOptions,
+        HttpPiiDetectionClient? ownedClient)
     {
         // resolve the analysis language the same way PiiRule will (piiOptions?.Language ?? "en") and pin
         // the recognizer to it, so the registry never filters the remote recognizer out on a mismatch.
         var language = piiOptions?.Language ?? "en";
-        var registry = PiiRecognizers.CreateRegistry(language, piiOptions?.Countries);
 
-        // the recognizer wraps the detection client, which for the built-in HTTP one owns an
-        // HttpClient. TasmanianDevil 0.2.1 does not make either disposable; 0.3.0 does, so the
-        // handover is written to pick up whichever of them implements IDisposable at runtime.
-        var recognizer = new RemotePiiRecognizer(client, remoteOptions, supportedLanguage: language);
+        RemotePiiRecognizer recognizer;
+        RecognizerRegistry registry;
+        try
+        {
+            registry = PiiRecognizers.CreateRegistry(language, piiOptions?.Countries);
+
+            // the recognizer does not dispose a client it is given, so the rule is handed the recognizer
+            // and, when this class created it, the client; a client the caller supplied stays theirs
+            recognizer = new RemotePiiRecognizer(client, remoteOptions, supportedLanguage: language);
+        }
+        catch
+        {
+            ownedClient?.Dispose();
+            throw;
+        }
+
         registry.AddRecognizer(recognizer);
-        var owned = Disposables(recognizer, client);
+        List<IDisposable> owned = ownedClient is null ? [recognizer] : [recognizer, ownedClient];
 
         // defaultScoreThreshold 0 here; PiiRule applies PiiOptions.ScoreThreshold per evaluation.
         var engine = new AnalyzerEngine(
             registry,
-            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Substring),
+            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Compound),
             defaultScoreThreshold: 0);
 
         // the recognizer reports a remote failure it swallows (see Prepare) and throws one it does
@@ -131,7 +158,20 @@ public static class RemotePiiGuardrailBuilderExtensions
             OnError = remoteOptions.FailOpen ? ErrorBehavior.FailOpen : ErrorBehavior.FailClosed,
         };
 
-        builder.AddRule(new PiiRule(piiOptions, analyzer: engine, ownedResources: owned, ruleOptions: ruleOptions));
+        PiiRule rule;
+        try
+        {
+            rule = new PiiRule(piiOptions, analyzer: engine, ownedResources: owned, ruleOptions: ruleOptions);
+        }
+        catch
+        {
+            // a rule that was refused never takes the resources over
+            foreach (var resource in owned)
+                resource.Dispose();
+            throw;
+        }
+
+        builder.AddRule(rule);
         return builder;
     }
 
@@ -201,21 +241,5 @@ public static class RemotePiiGuardrailBuilderExtensions
         }
 
         return prepared;
-    }
-
-    /// <summary>
-    /// Collects whichever of the supplied objects implement <see cref="IDisposable"/>, so the
-    /// handover survives the engine package gaining (or losing) disposability between versions.
-    /// </summary>
-    private static List<IDisposable> Disposables(params object[] candidates)
-    {
-        var owned = new List<IDisposable>(candidates.Length);
-        foreach (var candidate in candidates)
-        {
-            if (candidate is IDisposable disposable && !owned.Contains(disposable))
-                owned.Add(disposable);
-        }
-
-        return owned;
     }
 }

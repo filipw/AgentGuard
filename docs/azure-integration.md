@@ -54,7 +54,7 @@ var policy = new GuardrailPolicyBuilder("rag-agent")
 
 // Pass documents via context properties
 var ctx = new GuardrailContext { Text = userQuery, Phase = GuardrailPhase.Input };
-ctx.Properties[AzurePromptShieldRule.DocumentsKey] = new[] { emailBody, ragChunk };   // any IEnumerable<string>, or one string
+ctx.Properties[AzurePromptShieldRule.DocumentsKey] = new[] { emailBody, ragChunk };   // a string, any sequence of strings, or a JsonElement string / array of strings; any other type throws
 var result = await pipeline.RunAsync(ctx);
 ```
 
@@ -148,6 +148,8 @@ Blocklist matches include metadata in the result:
 - `blocklistItemText` - the specific term that matched
 - `totalMatches` - number of blocklist matches found
 
+The result's `Reason` does not name the matched term: a reason is logged and exported, and the term is a piece of the text.
+
 ## Two APIs, Two Purposes
 
 | Layer | API | Detects | Example |
@@ -217,13 +219,24 @@ The services cap what one request may carry, so AgentGuard splits longer input r
 - **Content Safety** - text goes in windows of up to 10,000 characters (1,000 overlap); each category reports its worst severity across windows, and `HaltOnBlocklistHit` stops at the first window with a blocklist hit.
 - **Protected Material** (text and code) - input under 110 characters is not sent (the service requires at least 110) and counts as not detected; longer input goes in windows of up to 10,000 characters (1,000 overlap).
 
-Requests are sent one at a time. Each window is a billable call, so latency and cost grow with input length.
+Requests are sent one at a time, and each is a billable call. One analysis makes at most `AzureAnalysisLimits.MaxRequests` requests (default 16: about 130,000 characters of prompt, or 145,000 of text) and has `AzureAnalysisLimits.Timeout` (default 30 seconds) to finish, retries and rate-limit waits included. Longer input is not sent, and is blocked as too long (Medium severity, `inputTooLong` metadata) whatever `OnError` is - its length is the sender's choice, and padding a message must not buy a pass. Protected Material with `Action = Warn` warns instead. Running out of time is a failure like an outage, decided by `OnError`.
+
+```csharp
+var limits = new AzureAnalysisLimits { MaxRequests = 32, Timeout = TimeSpan.FromSeconds(60) };
+var shield = new AzurePromptShieldClient(endpoint, apiKey, limits: limits);   // last argument of each client; `limits:` on the builder overloads
+```
+
+Endpoints must be absolute `https://` URLs (`http://` for a loopback address only) and are checked when the client is built. A client that creates its own `HttpClient` does not follow redirects; if you pass your own, turn `AllowAutoRedirect` off on its handler.
 
 ## Fail-Open Behavior
 
-All Azure clients (Prompt Shield, Content Safety, Protected Material) fail open on errors by default - they return non-blocking results so the agent continues. Error results include `IsError = true` so callers can distinguish "checked and clean" from "failed to check"; set `OnError = ErrorBehavior.FailClosed` on the rule options to block instead. When input is split and a request fails, the remaining requests are skipped: the result is an error unless an earlier request already found an attack, a violation or a match, which then decides the verdict. Cancelling the caller's token always propagates instead of becoming an error result.
+All Azure clients (Prompt Shield, Content Safety, Protected Material) fail open on errors by default - they return non-blocking results so the agent continues. Error results include `IsError = true` so callers can distinguish "checked and clean" from "failed to check"; set `OnError = ErrorBehavior.FailClosed` on the rule options to block instead.
 
-A successful response that lacks the analysis it was asked for is an error too, not a clean result: a Prompt Shields 200 without `userPromptAnalysis.attackDetected` or with fewer analysed documents than were sent, a Protected Material 200 without `protectedMaterialAnalysis.detected`, and a Content Safety response with no category severities and no blocklist match. An attack reported in the same response still blocks. Azure PII failures are reported the same way - see [Remote PII Detection](remote-pii.md#fail-open-behavior-both-detectors).
+Failing open covers outages only: an unreachable service, a timeout, 408, 429 after the retries, 5xx, or an incomplete response. A redirect or any other 4xx (the 401 of a wrong key, 403, 404, 400) is not an outage, and will not get better by itself: under `FailOpen` and `Warn` it is thrown (`HttpRequestException` from Prompt Shields and Protected Material, `RequestFailedException` from Content Safety), and under `FailClosed` it is a blocking error result. A guard with a wrong key therefore fails loudly on the first call instead of passing everything.
+
+When input is split and a request fails, the remaining requests are skipped: the result is an error unless an earlier request already found an attack, a violation or a match, which then decides the verdict. Cancelling the caller's token always propagates instead of becoming an error result.
+
+A successful response that lacks the analysis it was asked for is an error too, not a clean result: a Prompt Shields 200 without `userPromptAnalysis.attackDetected` or with fewer analysed documents than were sent, a Protected Material 200 without `protectedMaterialAnalysis.detected`, and a Content Safety response that lacks a severity for any category in `Categories` (unless a blocklist hit halted the analysis). An attack reported in the same response still blocks. Azure PII failures are reported the same way - see [Remote PII Detection](remote-pii.md#fail-open-behavior-both-detectors).
 
 The Prompt Shields and Protected Material clients send a request that is answered with HTTP 429 up to three times, waiting for the service's `Retry-After` in between (1 second when it gives none, capped at 10 seconds); after that the request counts as failed. The Content Safety classifier goes through the Azure SDK's `ContentSafetyClient`, which applies the SDK's retry policy (configurable through its client options).
 

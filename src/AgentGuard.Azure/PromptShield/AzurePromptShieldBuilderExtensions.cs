@@ -34,15 +34,22 @@ public static class AzurePromptShieldBuilderExtensions
     /// <param name="apiKey">API key for the Content Safety resource.</param>
     /// <param name="options">Optional configuration.</param>
     /// <param name="logger">Optional logger.</param>
+    /// <param name="limits">How many requests one evaluation may make and how long it may take. Defaults when null.</param>
     /// <returns>The builder for chaining.</returns>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="endpoint"/> is not an absolute <c>https://</c> URL (<c>http://</c>
+    /// is accepted for a loopback address only), or <paramref name="apiKey"/> is blank.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when a value in <paramref name="limits"/> or <paramref name="options"/> is out of range.</exception>
     public static GuardrailPolicyBuilder BlockPromptInjectionWithAzurePromptShield(
         this GuardrailPolicyBuilder builder,
         string endpoint,
         string apiKey,
         AzurePromptShieldOptions? options = null,
-        ILogger<AzurePromptShieldClient>? logger = null)
+        ILogger<AzurePromptShieldClient>? logger = null,
+        AzureAnalysisLimits? limits = null)
     {
-        var client = new AzurePromptShieldClient(endpoint, apiKey, logger: logger);
+        var client = new AzurePromptShieldClient(endpoint, apiKey, logger: logger, limits: limits);
         builder.AddRule(new AzurePromptShieldRule(client, options));
         return builder;
     }

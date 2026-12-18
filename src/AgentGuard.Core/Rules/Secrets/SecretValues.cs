@@ -99,12 +99,13 @@ internal static class SecretValues
     /// <summary>
     /// Whether <paramref name="value"/> stands for a value filled in elsewhere: a variable or template
     /// reference (<c>${DB_PASSWORD}</c>, <c>$DB_PASSWORD</c>, <c>{{ secrets.key }}</c>,
-    /// <c>%PASSWORD%</c>, <c>%(password)s</c>) or a bracketed description (<c>&lt;your-password&gt;</c>,
-    /// <c>[password]</c>).
+    /// <c>{password}</c>, <c>%PASSWORD%</c>, <c>%(password)s</c>) or a bracketed description
+    /// (<c>&lt;your-password&gt;</c>, <c>[password]</c>).
     /// </summary>
     /// <remarks>
     /// The whole value has to have that shape. A password that merely starts with one of the
-    /// characters - <c>$uperS3cret!9</c>, <c>(Tr0ub4dor&amp;3)</c>, <c>%40dm1n</c> - is a password.
+    /// characters - <c>$uperS3cret!9</c>, <c>(Tr0ub4dor&amp;3)</c>, <c>%40dm1n</c> - is a password,
+    /// and so is one in the braces ODBC quotes values with: <c>{S3cr3t-Pa55w0rd!}</c>.
     /// </remarks>
     internal static bool IsTemplateReference(ReadOnlySpan<char> value)
     {
@@ -129,7 +130,11 @@ internal static class SecretValues
                 return value[1] == '(' ? value.IndexOf(')') == value.Length - 2 : value.Length == 2 && char.IsAsciiLetter(value[1]);
 
             case '{':
-                return last == '}';
+                // {{ name }} is a template in every dialect. Single braces are also how ODBC quotes a
+                // value (Pwd={S3cr3t;x}), so what they hold has to read as a name, not as a password
+                if (last != '}')
+                    return false;
+                return value[1] == '{' ? value.Length >= 4 && value[^2] == '}' : IsPlaceholderName(value[1..^1]);
 
             case '<':
                 return last == '>' && IsDescription(value[1..^1]);
@@ -159,6 +164,25 @@ internal static class SecretValues
             else if (char.IsAsciiLetterLower(c)) lower = true;
             else if (char.IsAsciiDigit(c)) digit = true;
             else if (c != '_') return false;
+        }
+
+        return !(upper && lower && digit);
+    }
+
+    // what stands between the braces of a placeholder: a name, a path of names or a format index
+    // ({password}, {db.password}, { DB_PASSWORD }, {0}). Mixed case together with digits is what a
+    // password looks like, as it is for a shell variable.
+    private static bool IsPlaceholderName(ReadOnlySpan<char> inner)
+    {
+        if (!IsDescription(inner))
+            return false;
+
+        bool upper = false, lower = false, digit = false;
+        foreach (var c in inner)
+        {
+            if (char.IsAsciiLetterUpper(c)) upper = true;
+            else if (char.IsAsciiLetterLower(c)) lower = true;
+            else if (char.IsAsciiDigit(c)) digit = true;
         }
 
         return !(upper && lower && digit);

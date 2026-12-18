@@ -119,6 +119,13 @@ public sealed class RuleConfiguration
     /// <summary>Include structured threat classification. Default: true.</summary>
     public bool? IncludeClassification { get; set; }
 
+    // --- PromptInjection, Secrets, ToolCallGuardrail, ToolResultGuardrail ---
+    /// <summary>
+    /// What the rule does when a scan could not be finished and nothing was found in what was read:
+    /// FailClosed (block), Warn or FailOpen. Default: FailClosed.
+    /// </summary>
+    public string? OnError { get; set; }
+
     // --- Secrets ---
     /// <summary>Secret action: Block or Redact. Default: Block.</summary>
     public string? SecretAction { get; set; }

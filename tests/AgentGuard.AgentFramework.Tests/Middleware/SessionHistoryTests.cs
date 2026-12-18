@@ -1,3 +1,4 @@
+using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Builders;
 using AgentGuard.Pii;
 using FluentAssertions;
@@ -113,6 +114,85 @@ public class SessionHistoryTests
         response.Text.Should().Be("Your rep is <EMAIL_ADDRESS>.");
         ((ChatClientAgentSession)session).ConversationId.Should().Be("conv-1");
         History(agent, session).Should().BeEmpty();
+    }
+
+    // the agent has saved the response by the time the output rules run; when they end without a
+    // verdict the answer nobody judged must not stay in the history
+    [Theory]
+    [InlineData(Mode.Run)]
+    [InlineData(Mode.BufferedStreaming)]
+    [InlineData(Mode.ProgressiveStreaming)]
+    public async Task ShouldWithholdTheSavedResponse_WhenAnOutputRuleThrows(Mode mode)
+    {
+        var model = new ScriptedChatClient((_, call) =>
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, call == 0 ? $"Your token is {Secret}" : "ok")));
+        var (agent, session) = await BuildAsync(model, b => b.DetectSecrets().AddRule(new ThrowingOutputRule()), mode);
+
+        var run = () => RunAsync(agent, "what is my token?", session, mode);
+        await run.Should().ThrowAsync<InvalidOperationException>();
+
+        History(agent, session).Select(m => m.Text).Should().NotContain(t => t.Contains(Secret));
+        History(agent, session).Last().Text.Should().Be(SessionHistoryRewriter.UnverifiedResponsePlaceholder);
+    }
+
+    [Fact]
+    public async Task ShouldWithholdTheSavedResponse_WhenTheCallerCancelsDuringTheOutputCheck()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var model = new ScriptedChatClient((_, _) =>
+        {
+            // the caller goes away as the model finishes
+            cancellation.Cancel();
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, $"Your token is {Secret}"));
+        });
+        var (agent, session) = await BuildAsync(model, b => b.DetectSecrets(), Mode.Run);
+
+        var run = () => agent.RunAsync("what is my token?", session, cancellationToken: cancellation.Token);
+        await run.Should().ThrowAsync<OperationCanceledException>();
+
+        History(agent, session).Select(m => m.Text).Should().NotContain(t => t.Contains(Secret));
+    }
+
+    // with this option the framework marks the response and the session with an id of its own although
+    // the history is still kept locally
+    [Theory]
+    [InlineData(Mode.Run)]
+    [InlineData(Mode.BufferedStreaming)]
+    [InlineData(Mode.ProgressiveStreaming)]
+    public async Task ShouldSaveTheViolationMessage_WhenHistoryIsPersistedPerServiceCall(Mode mode)
+    {
+        var model = new ScriptedChatClient((_, call) =>
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, call == 0 ? $"Your token is {Secret}" : "ok")));
+
+        var policy = new GuardrailPolicyBuilder().DetectSecrets().OnViolation(v => v.RejectWithMessage("Blocked."));
+        if (mode == Mode.ProgressiveStreaming)
+            policy.UseProgressiveStreaming();
+
+        var agent = model
+            .AsAIAgent(new ChatClientAgentOptions { Name = "a", RequirePerServiceCallChatHistoryPersistence = true })
+            .AsBuilder().UseAgentGuard(policy.Build()).Build();
+        var session = await agent.CreateSessionAsync();
+
+        await RunAsync(agent, "what is my token?", session, mode);
+
+        History(agent, session).Select(m => m.Text).Should().Equal("what is my token?", "Blocked.");
+
+        await RunAsync(agent, "thanks", session, mode);
+
+        model.Calls[1].Select(m => m.Text).Should().NotContain(t => t.Contains(Secret));
+    }
+
+    private sealed class ThrowingOutputRule : IGuardrailRule
+    {
+        public string Name => "throwing";
+
+        public GuardrailPhase Phase => GuardrailPhase.Output;
+
+        // ahead of the secrets rule, so no verdict is reached
+        public int Order => 1;
+
+        public ValueTask<GuardrailResult> EvaluateAsync(GuardrailContext context, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("the rule failed");
     }
 
     private static async Task<(AIAgent Agent, AgentSession Session)> BuildAsync(

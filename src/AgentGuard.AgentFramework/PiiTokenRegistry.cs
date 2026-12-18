@@ -16,6 +16,11 @@ namespace AgentGuard.AgentFramework;
 /// is serialized with the session. It keeps the most recent <see cref="Capacity"/> tokens, oldest first.
 /// </para>
 /// <para>
+/// A token is sealed to the entity type it was minted for and can only be decrypted with it, so an entry is the
+/// token, a colon and the entity type (<c>Ag...:PERSON</c>); the colon is not a character a token can hold. An
+/// entry without one is a token recorded before tokens were bound to an entity type, which decrypts without.
+/// </para>
+/// <para>
 /// Recording reads the list, adds to a copy and writes the copy back, one recording at a time for a session
 /// object, so tools that run concurrently in one run, or runs that share the session object, each keep their
 /// tokens. The list itself is never modified in place, so a run still reading an older copy is not affected.
@@ -37,15 +42,18 @@ internal static class PiiTokenRegistry
     /// <summary>Returns the tokens recorded for <paramref name="session"/>, oldest first; none without a session.</summary>
     /// <param name="session">The run's session, if it has one.</param>
     /// <returns>The recorded tokens.</returns>
-    public static IReadOnlyList<string> Read(AgentSession? session)
+    public static IReadOnlyList<RecordedPiiToken> Read(AgentSession? session) =>
+        [.. ReadEntries(session).Where(entry => !string.IsNullOrEmpty(entry)).Select(RecordedPiiToken.Parse)];
+
+    private static string[] ReadEntries(AgentSession? session)
     {
         if (session is null)
             return [];
 
         try
         {
-            return session.StateBag.TryGetValue<string[]>(StateKey, out var tokens, PiiTokenRegistryJsonContext.Default.Options)
-                ? tokens ?? []
+            return session.StateBag.TryGetValue<string[]>(StateKey, out var entries, PiiTokenRegistryJsonContext.Default.Options)
+                ? entries ?? []
                 : [];
         }
         catch (JsonException)
@@ -61,19 +69,22 @@ internal static class PiiTokenRegistry
     /// </summary>
     /// <param name="session">The run's session.</param>
     /// <param name="tokens">The tokens minted for the run: its request's, or a tool result's.</param>
-    public static void Record(AgentSession session, IEnumerable<string> tokens)
+    public static void Record(AgentSession session, IEnumerable<KeyValuePair<string, PiiToken>> tokens)
     {
         lock (RecordingLocks.GetOrCreateValue(session))
         {
-            var recorded = Read(session);
+            var recorded = ReadEntries(session);
             var known = new HashSet<string>(recorded, StringComparer.Ordinal);
 
-            var added = tokens.Where(known.Add).ToList();
+            var added = tokens
+                .Select(token => new RecordedPiiToken(token.Key, token.Value.EntityType).ToEntry())
+                .Where(known.Add)
+                .ToList();
             if (added.Count == 0)
                 return;
 
             var all = recorded.Concat(added);
-            var excess = recorded.Count + added.Count - Capacity;
+            var excess = recorded.Length + added.Count - Capacity;
 
             session.StateBag.SetValue(
                 StateKey,
@@ -81,6 +92,36 @@ internal static class PiiTokenRegistry
                 PiiTokenRegistryJsonContext.Default.Options);
         }
     }
+}
+
+/// <summary>A token reversible redaction minted, with what it stands for.</summary>
+/// <param name="EntityType">The entity type the token was minted for, which it is sealed to.</param>
+/// <param name="Original">The value the token stands for.</param>
+internal readonly record struct PiiToken(string EntityType, string Original);
+
+/// <summary>A token as a session records it: without its value.</summary>
+/// <param name="Token">The ciphertext token.</param>
+/// <param name="EntityType">
+/// The entity type the token is sealed to; null for a token recorded before tokens were bound to one.
+/// </param>
+internal readonly record struct RecordedPiiToken(string Token, string? EntityType)
+{
+    private const char Separator = ':';
+
+    /// <summary>Reads an entry of the session's list.</summary>
+    /// <param name="entry">The token, or the token, a colon and its entity type.</param>
+    /// <returns>The recorded token.</returns>
+    public static RecordedPiiToken Parse(string entry)
+    {
+        var separator = entry.IndexOf(Separator, StringComparison.Ordinal);
+        return separator < 0
+            ? new RecordedPiiToken(entry, null)
+            : new RecordedPiiToken(entry[..separator], entry[(separator + 1)..]);
+    }
+
+    /// <summary>The entry of the session's list this token is stored as.</summary>
+    /// <returns>The token, a colon and its entity type; the token alone when it has none.</returns>
+    public string ToEntry() => EntityType is null ? Token : $"{Token}{Separator}{EntityType}";
 }
 
 /// <summary>Serializes the token list without reflection, so it works in trimmed and native AOT apps.</summary>

@@ -91,12 +91,25 @@ internal static class RegexPatterns
             {
                 if (attempt >= Attempts)
                 {
+                    t_unfinishedScans++;
                     result = default;
                     return false;
                 }
             }
         }
     }
+
+    // matches on this thread that ran out of time on every attempt
+    [ThreadStatic]
+    private static int t_unfinishedScans;
+
+    /// <summary>
+    /// How many matches on the current thread have run out of time on every attempt, through any
+    /// helper of this class. A rule whose detectors treat a timeout as "no match" reads it before and
+    /// after a synchronous scan: a difference means the scan did not finish, which is not a clean
+    /// verdict.
+    /// </summary>
+    internal static int UnfinishedScansOnThisThread => t_unfinishedScans;
 
     /// <summary>
     /// Finds the first match. Returns <c>false</c> when the pattern times out on every attempt;
@@ -144,7 +157,10 @@ internal static class RegexPatterns
             catch (RegexMatchTimeoutException)
             {
                 if (attempt >= Attempts)
+                {
+                    t_unfinishedScans++;
                     return false;
+                }
             }
         }
     }

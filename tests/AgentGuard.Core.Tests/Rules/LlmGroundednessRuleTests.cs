@@ -45,7 +45,8 @@ public class LlmGroundednessRuleTests
 
         result.IsBlocked.Should().BeTrue();
         result.Severity.Should().Be(GuardrailSeverity.Medium);
-        result.Reason.Should().Contain("the order was delivered on March 15th");
+        result.Reason.Should().Be("Response contains a claim the conversation does not support.");
+        result.Metadata![LlmGroundednessRule.UngroundedClaimKey].Should().Be("the order was delivered on March 15th");
     }
 
     [Fact]
@@ -86,8 +87,13 @@ public class LlmGroundednessRuleTests
 
         capturedMessages.Should().NotBeNull();
         var systemPrompt = capturedMessages!.First().Text!;
-        systemPrompt.Should().Contain("What is my order status?");
-        systemPrompt.Should().Contain("Your order #123 shipped yesterday.");
+        systemPrompt.Should().NotContain("What is my order status?", "the history is not part of the system prompt");
+
+        var prompt = capturedMessages!.ToList();
+        prompt.Select(m => m.Role).Should().Equal(ChatRole.System, ChatRole.User, ChatRole.User);
+        prompt[1].Text.Should().Contain("User: What is my order status?");
+        prompt[1].Text.Should().Contain("Assistant: Your order #123 shipped yesterday.");
+        prompt[2].Text.Should().Be("As I mentioned, your order #123 shipped yesterday.");
     }
 
     [Fact]

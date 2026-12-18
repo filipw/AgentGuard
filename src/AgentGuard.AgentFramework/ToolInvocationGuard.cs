@@ -47,7 +47,22 @@ internal static class ToolInvocationGuard
             if (blockedCall is not null)
                 return Blocked(agent, ctx, options, blockedCall, options.BlockedToolCallPlaceholder, "tool-call");
 
-            var raw = await next(ctx, ct);
+            object? raw;
+            try
+            {
+                raw = await next(ctx, ct);
+            }
+            catch (Exception ex) when (pipelines.ChecksResults && ex is not OperationCanceledException && !string.IsNullOrEmpty(ex.Message))
+            {
+                // a failed tool has a result too: FunctionInvokingChatClient hands the model the
+                // exception's message when IncludeDetailedErrors is on, and that message is often text
+                // the tool got from somewhere else - a server's error page, a file's contents
+                var errorCheck = await pipelines.CheckResultAsync(ctx.Function.Name, ex.Message, messages, agent.Name, stage: null, ct);
+                if (errorCheck.IsBlocked)
+                    return Blocked(agent, ctx, options, errorCheck.Blocking!, options.BlockedPlaceholder, "tool-result");
+
+                throw;
+            }
 
             if (!pipelines.ChecksResults)
                 return raw;

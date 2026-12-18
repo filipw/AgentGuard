@@ -908,6 +908,60 @@ public class ConfigurationBindingTests
         act.Should().Throw<InvalidOperationException>().WithMessage($"'{value}' is not a valid *");
     }
 
+    // the regex and tool rules block an unfinished scan by default; configuration can say otherwise
+    [Theory]
+    [InlineData("ToolCallGuardrail", "ToolCalls")]
+    [InlineData("ToolResultGuardrail", "ToolResults")]
+    public async Task ShouldApplyOnError_WhenARuleIsConfiguredWithIt(string type, string propertyKey)
+    {
+        var byDefault = BuildProvider(new() { ["DefaultPolicy:Rules:0:Type"] = type })
+            .GetRequiredService<IAgentGuardFactory>().GetDefaultPolicy().Rules.Single();
+        var failOpen = BuildProvider(new()
+        {
+            ["DefaultPolicy:Rules:0:Type"] = type,
+            ["DefaultPolicy:Rules:0:OnError"] = "failopen",
+        }).GetRequiredService<IAgentGuardFactory>().GetDefaultPolicy().Rules.Single();
+
+        // something the rule cannot read is an unfinished scan
+        GuardrailContext Unreadable()
+        {
+            var context = new GuardrailContext { Text = "", Phase = GuardrailPhase.Output };
+            context.Properties[propertyKey] = 42;
+            return context;
+        }
+
+        var blocked = await byDefault.EvaluateAsync(Unreadable());
+        var passed = await failOpen.EvaluateAsync(Unreadable());
+
+        blocked.IsBlocked.Should().BeTrue();
+        blocked.IsError.Should().BeTrue();
+        passed.IsBlocked.Should().BeFalse();
+        passed.IsError.Should().BeTrue("failing open is never a clean result");
+    }
+
+    [Theory]
+    [InlineData("PromptInjection")]
+    [InlineData("Secrets")]
+    [InlineData("ToolCallGuardrail")]
+    [InlineData("ToolResultGuardrail")]
+    public void ShouldReadOnError_AndRejectAValueThatIsNotABehavior(string type)
+    {
+        var accepted = BuildProvider(new()
+        {
+            ["DefaultPolicy:Rules:0:Type"] = type,
+            ["DefaultPolicy:Rules:0:OnError"] = "Warn",
+        });
+        var rejected = BuildProvider(new()
+        {
+            ["DefaultPolicy:Rules:0:Type"] = type,
+            ["DefaultPolicy:Rules:0:OnError"] = "Sometimes",
+        });
+
+        accepted.GetRequiredService<IAgentGuardFactory>().GetDefaultPolicy().Rules.Should().ContainSingle();
+        var act = () => rejected.GetRequiredService<IAgentGuardFactory>();
+        act.Should().Throw<InvalidOperationException>().WithMessage("'Sometimes' is not a valid *");
+    }
+
     [Fact]
     public void ShouldAcceptFlagNames_WhenCombinedWithCommas()
     {
@@ -951,14 +1005,14 @@ public class ConfigurationBindingTests
     // on a default the configuration appears to override
 
     [Theory]
-    [InlineData("Secrets", "Action", "Redact", "SecretAction")]
-    [InlineData("ToolResultGuardrail", "SecretAction", "Redact", "Action, StripUnicodeControl")]
+    [InlineData("Secrets", "Action", "Redact", "OnError, SecretAction")]
+    [InlineData("ToolResultGuardrail", "SecretAction", "Redact", "Action, OnError, StripUnicodeControl")]
     [InlineData("Retrieval", "Action", "Sanitize", "DetectPii, DetectPromptInjection, DetectSecrets, RetrievalAction")]
-    [InlineData("PromptInjection", "Threshold", "0.5", "Sensitivity")]
+    [InlineData("PromptInjection", "Threshold", "0.5", "OnError, Sensitivity")]
     [InlineData("PiiRedaction", "Endpoint", "https://detector.example.com", "Countries, Entities, Replacement")]
     [InlineData("TokenLimit", "Sensitivity", "High", "MaxTokens, OverflowStrategy, Phase")]
     [InlineData("InputNormalization", "MaxTokens", "100", "DecodeBase64, DecodeHex, DetectReversedText, NormalizeUnicode")]
-    [InlineData("ToolCallGuardrail", "Action", "Block", "Categories")]
+    [InlineData("ToolCallGuardrail", "Action", "Block", "Categories, OnError")]
     [InlineData("DefenderPromptInjection", "ModelPath", "model.onnx", "MaxWindows, Threshold, WindowOverlap, WindowSize")]
     [InlineData("DebertaPromptInjection", "Sensitivity", "High", "MaxWindows, ModelPath, Threshold, TokenizerPath, WindowOverlap, WindowSize")]
     [InlineData("ContentSafety", "Sensitivity", "High", "BlocklistNames, HaltOnBlocklistHit, MaxAllowedSeverity")]

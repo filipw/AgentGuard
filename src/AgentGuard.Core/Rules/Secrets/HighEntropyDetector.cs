@@ -46,8 +46,8 @@ internal sealed class HighEntropyDetector
 
     private static readonly string[] SubresourceIntegrityPrefixes = ["sha1-", "sha256-", "sha384-", "sha512-"];
 
-    // how much text one scan covers; a chunk ends at a line break, so a line longer than this is
-    // scanned whole
+    // how much text one scan covers. A chunk ends at a line break, or inside a longer line at a
+    // space no match can span; only a line without one is scanned whole.
     private const int ChunkLength = 64 * 1024;
 
     private readonly Regex _tokenPattern;
@@ -69,7 +69,7 @@ internal sealed class HighEntropyDetector
         // scan linear.
         _keyedValuePattern = new Regex(
             @"(?i)(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,40}?(?:key|secret|token|password|passwd|pwd|auth|credentials?)"
-            + @"[""']?[^\S\r\n]*(?::|=>?)[^\S\r\n]*[""']?(?<value>[^\s""'`,;:&|<>(){}\[\]\\]{" + keyedMinLength + ",})",
+            + @"(?:\\{0,3}[""'])?[^\S\r\n]*(?::|=>?)[^\S\r\n]*(?:\\{0,3}[""'])?(?<value>[^\s""'`,;:&|<>(){}\[\]\\]{" + keyedMinLength + ",})",
             Options, timeout);
 
         // URLs, and JWT-like chains of base64url segments starting with eyJ
@@ -89,20 +89,30 @@ internal sealed class HighEntropyDetector
     /// <remarks>
     /// No match of the three patterns crosses a line break - tokens, URLs and JWTs hold no whitespace,
     /// and a keyed value allows spaces but no line break - so the text is scanned in chunks of whole
-    /// lines. A pattern that exceeds its match timeout ends only the chunk it was scanning: what was
-    /// found up to that point still counts, and a long line cannot hide a secret on another line.
+    /// lines, and a long line in chunks that end at a space no match can span. A pattern that
+    /// exceeds its match timeout ends only the chunk it was scanning: what was found up to that point
+    /// still counts, a long line cannot hide a secret on another line, and the chunk is counted in
+    /// <paramref name="unfinished"/> - a chunk that could not be read is not a clean one.
     /// </remarks>
-    public bool Scan(string text, string? replacement, out string rewritten)
+    /// <param name="text">The text to scan.</param>
+    /// <param name="replacement">What to put in place of each token, or null to stop at the first.</param>
+    /// <param name="rewritten">The text with the tokens replaced.</param>
+    /// <param name="unfinished">How many chunks ran out of time on every attempt.</param>
+    public bool Scan(string text, string? replacement, out string rewritten, out int unfinished)
     {
         rewritten = text;
+        unfinished = 0;
         var findings = new List<(int Start, int Length)>();
         var firstOnly = replacement is null;
 
         for (var chunkStart = 0; chunkStart < text.Length;)
         {
             var chunkEnd = ChunkEnd(text, chunkStart);
-            if (ScanChunk(text, chunkStart, chunkEnd - chunkStart, findings, firstOnly))
+            if (ScanChunk(text, chunkStart, chunkEnd - chunkStart, findings, firstOnly, out var incomplete))
                 return true;
+
+            if (incomplete)
+                unfinished++;
 
             chunkStart = chunkEnd;
         }
@@ -123,8 +133,9 @@ internal sealed class HighEntropyDetector
         return true;
     }
 
-    // where the chunk that starts at start ends: after the last line break within ChunkLength, so a
-    // long line gets a chunk of its own, or after the line that runs past it
+    // where the chunk that starts at start ends: after the last line break within ChunkLength, or,
+    // on a line longer than that, after the last space within it that no match can span - or, when
+    // the line has none there, after the first one behind it
     private static int ChunkEnd(string text, int start)
     {
         var limit = start + ChunkLength;
@@ -135,21 +146,47 @@ internal sealed class HighEntropyDetector
         if (lastBreak >= start)
             return lastBreak + 1;
 
-        var nextBreak = text.IndexOf('\n', limit);
-        return nextBreak < 0 ? text.Length : nextBreak + 1;
+        for (var index = limit - 1; index > start; index--)
+        {
+            if (IsSplitPoint(text, index))
+                return index + 1;
+        }
+
+        for (var index = limit; index < text.Length; index++)
+        {
+            if (text[index] == '\n' || IsSplitPoint(text, index))
+                return index + 1;
+        }
+
+        return text.Length;
+    }
+
+    // a single space between two tokens. Tokens, URLs and JWTs hold no whitespace, and the only
+    // whitespace a keyed value spans touches its separator - so a space with neither a separator
+    // nor more whitespace beside it is inside no match
+    private static bool IsSplitPoint(string text, int index)
+    {
+        if (text[index] != ' ' || index == 0 || index + 1 >= text.Length)
+            return false;
+
+        var before = text[index - 1];
+        var after = text[index + 1];
+        return !char.IsWhiteSpace(before) && before is not (':' or '=' or '>')
+            && !char.IsWhiteSpace(after) && after is not (':' or '=');
     }
 
     // scans text[start, start + length) and adds what it finds to findings; with firstOnly it returns
     // true at the first finding. Match(text, start, length) keeps the scan inside the chunk and
     // reports positions in the whole text.
-    private bool ScanChunk(string text, int start, int length, List<(int Start, int Length)> findings, bool firstOnly)
+    private bool ScanChunk(
+        string text, int start, int length, List<(int Start, int Length)> findings, bool firstOnly, out bool incomplete)
     {
         var before = findings.Count;
 
         // a scan that ran out of time is run again before it stands: see RegexPatterns
         for (var attempt = 1; ; attempt++)
         {
-            var found = ScanChunkOnce(text, start, length, findings, firstOnly, out var incomplete);
+            var found = ScanChunkOnce(text, start, length, findings, firstOnly, out incomplete);
             if (!incomplete || attempt >= RegexPatterns.Attempts)
                 return found;
 

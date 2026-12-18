@@ -71,6 +71,10 @@ public sealed class ChatMessageGuard
     // checks the tool results a request carries; null when the policy has no tool-result rule
     private readonly ToolRulePipelines? _requestTools;
 
+    // checks the tool calls a request asks to have run (an approved approval response); null when the
+    // policy has no tool-call rule
+    private readonly ToolRulePipelines? _requestToolCalls;
+
     // roles whose request messages the host vouches for, and which input rules therefore skip
     private readonly IReadOnlySet<ChatRole> _trustedRoles = new HashSet<ChatRole>();
 
@@ -110,6 +114,7 @@ public sealed class ChatMessageGuard
 
         var tools = ToolRulePipelines.Create(policy, ToolRulePipelines.DefaultResultRuleOrders, logger, ledger);
         _requestTools = tools.ChecksResults ? tools : null;
+        _requestToolCalls = tools.ToolCalls is not null ? tools : null;
     }
 
     // a view over an existing guard: same pipelines and verdict cache, its own stage, tool setting,
@@ -127,6 +132,7 @@ public sealed class ChatMessageGuard
         _verdicts = source._verdicts;
         _reuseVerdicts = source._reuseVerdicts;
         _requestTools = source._requestTools;
+        _requestToolCalls = source._requestToolCalls;
         _stage = stage;
         _guardToolContent = guardToolContent;
         _trustedRoles = trustedRoles;
@@ -218,8 +224,24 @@ public sealed class ChatMessageGuard
     /// out roles only the host writes.
     /// </para>
     /// <para>
-    /// When the policy has a tool-result rule, each <see cref="FunctionResultContent"/> in the request is
-    /// also checked the way the Agent Framework tool middleware checks a result before the model sees
+    /// The text a message carries outside <see cref="ChatMessage.Text"/> is judged by the same rules,
+    /// each text as a run of its own: a text attachment (<see cref="DataContent"/> with a text, JSON or
+    /// XML media type), reasoning text, the arguments of a tool call and an error message. One the
+    /// policy blocks is taken out of its message - an attachment becomes
+    /// <see cref="GuardrailChatContent.RemovedAttachmentPlaceholder"/>, a tool call keeps its name and
+    /// loses its arguments - and in the caller's newest message it blocks the call. A rewrite replaces
+    /// an attachment or reasoning text; the arguments of a tool call are not rewritten. Reasoning and
+    /// tool calls this guard released in a response are the model's own and are not judged again.
+    /// </para>
+    /// <para>
+    /// When the policy has a tool-call rule, a tool call the request marks as approved
+    /// (<see cref="ToolApprovalResponseContent"/>) is checked by it, and a violation blocks the call:
+    /// a function-invoking client below this guard runs an approved call without asking the model again.
+    /// </para>
+    /// <para>
+    /// When the policy has a tool-result rule, each tool result in the request (a function result, or
+    /// the result of a tool the service ran itself) is
+    /// checked the way the Agent Framework tool middleware checks a result before the model sees
     /// it: the output PII and secrets rules rewrite it, then the tool-result rule inspects it. A blocked
     /// result is replaced with <see cref="BlockedToolResultPlaceholder"/> and a sanitized one is
     /// substituted. This is what lets an <c>IChatClient</c> decorator placed inside a
@@ -251,7 +273,7 @@ public sealed class ChatMessageGuard
             var latestText = messages[latest].Text;
             var latestContext = CreateContext(latestText, GuardrailPhase.Input, messages, agentName);
             var latestResult = await Pipeline.RunAsync(latestContext, cancellationToken).ConfigureAwait(false);
-            Remember(latestText, latestResult);
+            Remember(latestText, messages, latest, latestResult);
 
             if (latestResult.IsBlocked)
                 return ChatMessageGuardResult.Blocked(messages, latestResult.BlockingResult!, latestContext);
@@ -281,6 +303,32 @@ public sealed class ChatMessageGuard
             }
         }
 
+        // what the caller's messages carry besides their text is read by the model too: a text
+        // attachment, reasoning, the arguments of a tool call in a transcript the caller wrote
+        // in the caller's newest message it is part of the input this call is about, text or no text
+        var newestCallerMessage = LastIndexOf(
+            messages, message => message.Role == ChatRole.User && IsUntrusted(message) && _isSupplemental?.Invoke(message) != true);
+
+        var attached = await GuardAttachedTextAsync(
+            (IReadOnlyList<ChatMessage>?)rewritten ?? messages,
+            Math.Max(latest, newestCallerMessage),
+            IsUntrusted,
+            agentName,
+            cancellationToken).ConfigureAwait(false);
+
+        if (attached.Blocking is not null)
+            return ChatMessageGuardResult.Blocked(messages, attached.Blocking, attached.BlockingContext!);
+
+        rewritten = attached.Messages ?? rewritten;
+
+        // a tool call the request says the user approved is one the function-invoking layer below runs
+        // without asking the model again, so this is the last point it can be checked before it runs
+        if (await CheckApprovedCallsAsync((IReadOnlyList<ChatMessage>?)rewritten ?? messages, agentName, cancellationToken)
+                .ConfigureAwait(false) is { } approvalBlock)
+        {
+            return approvalBlock;
+        }
+
         // the tool results the request carries go through the policy's tool-result rules before the
         // model reads them: inside a FunctionInvokingChatClient this is the only place they pass through,
         // and in a client-supplied transcript they are whatever the client wrote
@@ -301,11 +349,107 @@ public sealed class ChatMessageGuard
     /// <see cref="GuardInputAsync"/> would only replace.
     /// </summary>
     internal async ValueTask<GuardrailPipelineResult> EvaluateInputMessageAsync(
-        GuardrailContext context, CancellationToken cancellationToken)
+        GuardrailContext context, IReadOnlyList<ChatMessage> messages, int index, CancellationToken cancellationToken)
     {
         var result = await Pipeline.RunAsync(context, cancellationToken).ConfigureAwait(false);
-        Remember(context.Text, result);
+        Remember(context.Text, messages, index, result);
         return result;
+    }
+
+    // judges the text request messages carry outside ChatMessage.Text (see GuardrailChatContent.AttachedText)
+    // with the input rules, each text as a run of its own. One the policy blocks is taken out of its
+    // message; in the caller's newest message, when blockAt says so, it blocks the call like the text would
+    private async ValueTask<(List<ChatMessage>? Messages, GuardrailResult? Blocking, GuardrailContext? BlockingContext)> GuardAttachedTextAsync(
+        IReadOnlyList<ChatMessage> messages,
+        int blockAt,
+        Func<ChatMessage, bool> isGuarded,
+        string? agentName,
+        CancellationToken cancellationToken)
+    {
+        List<ChatMessage>? rewritten = null;
+
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var message = messages[i];
+            if (!isGuarded(message))
+                continue;
+
+            List<AIContent>? contents = null;
+
+            for (var j = 0; j < message.Contents.Count; j++)
+            {
+                var item = message.Contents[j];
+                var text = GuardrailChatContent.AttachedText(item);
+                if (string.IsNullOrWhiteSpace(text))
+                    continue;
+
+                // what this guard released in an answer is the model's own (see GetVerdictAsync)
+                if (message.Role == ChatRole.Assistant && _verdicts.TryGet(VerdictKind.ReleasedAnswer, text, null, out _))
+                    continue;
+
+                Verdict verdict;
+                if (i == blockAt)
+                {
+                    var context = CreateContext(text, GuardrailPhase.Input, messages, agentName);
+                    var result = await Pipeline.RunAsync(context, cancellationToken).ConfigureAwait(false);
+                    Remember(text, messages, i, result);
+
+                    if (result.IsBlocked)
+                        return (null, result.BlockingResult!, context);
+
+                    verdict = Verdict.From(result);
+                }
+                else
+                {
+                    verdict = await GetVerdictAsync(text, messages, i, agentName, cancellationToken).ConfigureAwait(false);
+                }
+
+                var replacement = verdict.IsBlocked
+                    ? GuardrailChatContent.WithoutAttachedText(item)
+                    : verdict.ModifiedText is { } modified ? GuardrailChatContent.WithAttachedText(item, modified) : null;
+
+                if (replacement is not null)
+                    (contents ??= [.. message.Contents])[j] = replacement;
+            }
+
+            if (contents is not null)
+                (rewritten ??= [.. messages])[i] = WithContents(message, contents);
+        }
+
+        return (rewritten, null, null);
+    }
+
+    // runs the tool-call rules on the calls the request's approval responses approve; returns the block,
+    // or null when they may run
+    private async ValueTask<ChatMessageGuardResult?> CheckApprovedCallsAsync(
+        IReadOnlyList<ChatMessage> messages, string? agentName, CancellationToken cancellationToken)
+    {
+        if (_requestToolCalls is null || !_guardToolContent)
+            return null;
+
+        List<AgentToolCall>? calls = null;
+        foreach (var message in messages)
+        {
+            if (_trustedRoles.Contains(message.Role))
+                continue;
+
+            foreach (var response in message.Contents.OfType<ToolApprovalResponseContent>())
+            {
+                if (response.Approved)
+                    (calls ??= []).AddRange(GuardrailChatContent.ExtractToolCalls([response]));
+            }
+        }
+
+        if (calls is null)
+            return null;
+
+        var result = await _requestToolCalls.CheckCallsAsync(calls, messages, agentName, _stage, cancellationToken).ConfigureAwait(false);
+        if (result is null)
+            return null;
+
+        var context = CreateContext("", GuardrailPhase.Input, messages, agentName);
+        context.Properties[ToolCallGuardrailRule.ToolCallsKey] = (IReadOnlyList<AgentToolCall>)calls;
+        return ChatMessageGuardResult.Blocked(messages, result.BlockingResult!, context);
     }
 
     // returns the messages with their tool results guarded, or null when no result changed
@@ -328,17 +472,13 @@ public sealed class ChatMessageGuard
 
             for (var j = 0; j < message.Contents.Count; j++)
             {
-                if (message.Contents[j] is not FunctionResultContent result)
-                    continue;
-
-                var content = GuardrailChatContent.ToText(result.Result);
+                var result = message.Contents[j];
+                var content = GuardrailChatContent.ToolResultText(result);
                 if (string.IsNullOrEmpty(content))
                     continue;
 
-                toolNames ??= ToolNamesByCallId(messages);
-                var toolName = result.CallId is not null && toolNames.TryGetValue(result.CallId, out var name)
-                    ? name
-                    : result.CallId ?? "unknown";
+                toolNames ??= GuardrailChatContent.ToolNamesByCallId(messages.SelectMany(m => m.Contents));
+                var toolName = GuardrailChatContent.ToolNameOf(result, toolNames);
 
                 var verdict = await GetToolResultVerdictAsync(toolName, content, messages, i, agentName, cancellationToken)
                     .ConfigureAwait(false);
@@ -347,7 +487,7 @@ public sealed class ChatMessageGuard
                 if (replacement is null)
                     continue;
 
-                (contents ??= [.. message.Contents])[j] = WithResult(result, replacement);
+                (contents ??= [.. message.Contents])[j] = GuardrailChatContent.WithToolResultText(result, replacement)!;
             }
 
             if (contents is not null)
@@ -365,38 +505,21 @@ public sealed class ChatMessageGuard
         string? agentName,
         CancellationToken cancellationToken)
     {
-        // keyed apart from message text: the same text is judged by other rules as a tool result, and
+        // kept apart from message text: the same text is judged by other rules as a tool result, and
         // the tool's name decides which patterns apply
-        var key = $"\0tool-result\0{toolName}\0{content}";
-        if (_reuseVerdicts && _verdicts.TryGet(key, out var cached))
+        if (_reuseVerdicts && _verdicts.TryGet(VerdictKind.ToolResult, content, toolName, out var cached))
             return cached;
 
         var check = await _requestTools!.CheckResultAsync(
             toolName, content, messages.Take(index).ToList(), agentName, _stage, cancellationToken).ConfigureAwait(false);
 
         var verdict = new Verdict(check.IsBlocked, check.Content);
-        if (_reuseVerdicts)
-            _verdicts.Set(key, verdict);
+
+        // like message text (see Remember): a check in which a rule failed open is not one to reuse
+        if (_reuseVerdicts && !check.IsIncomplete)
+            _verdicts.Set(VerdictKind.ToolResult, content, toolName, verdict);
         return verdict;
     }
-
-    private static Dictionary<string, string> ToolNamesByCallId(IReadOnlyList<ChatMessage> messages)
-    {
-        var names = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var call in messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>())
-        {
-            if (!string.IsNullOrEmpty(call.CallId) && !string.IsNullOrEmpty(call.Name))
-                names[call.CallId] = call.Name;
-        }
-
-        return names;
-    }
-
-    private static FunctionResultContent WithResult(FunctionResultContent result, string content) =>
-        new(result.CallId, content)
-        {
-            AdditionalProperties = result.AdditionalProperties
-        };
 
     // the raw provider representation is not carried over - it still holds the original content
     private static ChatMessage WithContents(ChatMessage message, IList<AIContent> contents) =>
@@ -442,6 +565,16 @@ public sealed class ChatMessageGuard
             else if (verdict.ModifiedText is { } modifiedText)
                 (rewritten ??= [.. messages])[i] = GuardrailChatContent.WithText(message, modifiedText);
         }
+
+        // their text attachments are read by the model like their text
+        var attached = await GuardAttachedTextAsync(
+            (IReadOnlyList<ChatMessage>?)rewritten ?? messages,
+            blockAt: -1,
+            static message => message.Role == ChatRole.User || message.Role == ChatRole.System,
+            agentName,
+            cancellationToken).ConfigureAwait(false);
+
+        rewritten = attached.Messages ?? rewritten;
 
         return rewritten is null
             ? ChatMessageGuardResult.Unchanged(messages)
@@ -621,14 +754,20 @@ public sealed class ChatMessageGuard
     {
         foreach (var message in messages)
         {
-            if (message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.Text))
-                _verdicts.Set(ReleasedKey(message.Text), default);
+            if (message.Role != ChatRole.Assistant)
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(message.Text))
+                _verdicts.Set(VerdictKind.ReleasedAnswer, message.Text, null, default);
+
+            // its reasoning and the arguments of its tool calls come back in the history too
+            foreach (var content in message.Contents)
+            {
+                if (GuardrailChatContent.AttachedText(content) is { } attached && !string.IsNullOrWhiteSpace(attached))
+                    _verdicts.Set(VerdictKind.ReleasedAnswer, attached, null, default);
+            }
         }
     }
-
-    // keyed apart from message text, so releasing a text as an answer says nothing about the same text
-    // arriving in another role
-    private static string ReleasedKey(string text) => $"\0released-assistant\0{text}";
 
     // substitutes the results the tool-result rule sanitized, matched in the order ExtractToolResults
     // produced them; returns null when there is nothing to substitute
@@ -650,10 +789,8 @@ public sealed class ChatMessageGuard
 
             for (var j = 0; j < message.Contents.Count; j++)
             {
-                if (message.Contents[j] is not FunctionResultContent result)
-                    continue;
-
-                var content = GuardrailChatContent.ToText(result.Result);
+                var result = message.Contents[j];
+                var content = GuardrailChatContent.ToolResultText(result);
                 if (string.IsNullOrEmpty(content))
                     continue;
 
@@ -664,7 +801,7 @@ public sealed class ChatMessageGuard
 
                 var cleaned = sanitized[n++].Content;
                 if (!string.Equals(cleaned, content, StringComparison.Ordinal))
-                    (contents ??= [.. message.Contents])[j] = WithResult(result, cleaned);
+                    (contents ??= [.. message.Contents])[j] = GuardrailChatContent.WithToolResultText(result, cleaned)!;
             }
 
             if (contents is not null)
@@ -734,18 +871,21 @@ public sealed class ChatMessageGuard
         return history;
     }
 
-    private async ValueTask<Verdict> GetVerdictAsync(
-        IReadOnlyList<ChatMessage> messages, int index, string? agentName, CancellationToken cancellationToken)
-    {
-        var text = messages[index].Text;
+    private ValueTask<Verdict> GetVerdictAsync(
+        IReadOnlyList<ChatMessage> messages, int index, string? agentName, CancellationToken cancellationToken) =>
+        GetVerdictAsync(messages[index].Text, messages, index, agentName, cancellationToken);
 
+    // the verdict on a text the message at index carries: its own text, or text attached to it
+    private async ValueTask<Verdict> GetVerdictAsync(
+        string text, IReadOnlyList<ChatMessage> messages, int index, string? agentName, CancellationToken cancellationToken)
+    {
         // an assistant message this guard released on the way out is the model's own earlier answer,
         // already through the output rules: the input rules, written for what a caller types, would only
         // misjudge it. Anything else in an assistant message is whatever the caller wrote.
-        if (messages[index].Role == ChatRole.Assistant && _verdicts.TryGet(ReleasedKey(text), out _))
+        if (messages[index].Role == ChatRole.Assistant && _verdicts.TryGet(VerdictKind.ReleasedAnswer, text, null, out _))
             return default;
 
-        if (_reuseVerdicts && _verdicts.TryGet(text, out var cached))
+        if (_reuseVerdicts && _verdicts.TryGet(VerdictKind.MessageText, text, ContextKey(messages, index), out var cached))
             return cached;
 
         // evaluate it against the conversation as it stood when it was the newest message
@@ -753,19 +893,50 @@ public sealed class ChatMessageGuard
         var result = await Pipeline.RunAsync(
             CreateContext(text, GuardrailPhase.Input, history, agentName), cancellationToken).ConfigureAwait(false);
 
-        Remember(text, result);
+        Remember(text, messages, index, result);
         return Verdict.From(result);
     }
 
     // keeps the verdict for reuse, unless it is one that should not outlive this evaluation: a rule
     // that could not reach a verdict (and failed open) may well reach one next time
-    private void Remember(string text, GuardrailPipelineResult result)
+    private void Remember(string text, IReadOnlyList<ChatMessage>? messages, int index, GuardrailPipelineResult result)
     {
         if (!_reuseVerdicts)
             return;
 
         if (!result.AllResults.Any(r => r.IsError))
-            _verdicts.Set(text, Verdict.From(result));
+            _verdicts.Set(VerdictKind.MessageText, text, ContextKey(messages, index), Verdict.From(result));
+    }
+
+    // how many of the messages before a text count as the context its verdict was reached in
+    private const int ContextMessageCount = 4;
+
+    // what a verdict on a text is kept under besides the text: the few messages before it. Rules may
+    // judge a text by the conversation it stands in (a topic judge reads "yes" differently after an
+    // off-topic question), so a verdict is reused only where the text follows the same messages - in
+    // the same conversation coming back as history - and never for the same words in someone else's.
+    // Only the nearest messages count, so a host that trims the oldest turns keeps its verdicts.
+    private static string? ContextKey(IReadOnlyList<ChatMessage>? messages, int index)
+    {
+        if (messages is null || index <= 0)
+            return null;
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> length = stackalloc byte[sizeof(int)];
+
+        for (var i = Math.Max(0, index - ContextMessageCount); i < Math.Min(index, messages.Count); i++)
+        {
+            // length-prefixed, so no choice of text can make two different contexts hash alike
+            foreach (var part in (ReadOnlySpan<string>)[messages[i].Role.Value, messages[i].Text])
+            {
+                var bytes = Encoding.UTF8.GetBytes(part);
+                BitConverter.TryWriteBytes(length, bytes.Length);
+                hash.AppendData(length);
+                hash.AppendData(bytes);
+            }
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private static ChatMessage WithoutReasoningText(ChatMessage message) =>
@@ -812,6 +983,8 @@ public sealed class ChatMessageGuard
     private bool IsCallerInput(ChatMessage message) =>
         IsGuardedUserMessage(message) && _isSupplemental?.Invoke(message) != true;
 
+    private bool IsUntrusted(ChatMessage message) => !_trustedRoles.Contains(message.Role);
+
     private bool IsGuardedInputMessage(ChatMessage message) =>
         !_trustedRoles.Contains(message.Role) && !string.IsNullOrWhiteSpace(message.Text);
 
@@ -832,25 +1005,35 @@ public sealed class ChatMessageGuard
             new(result.IsBlocked, !result.IsBlocked && result.WasModified ? result.FinalText : null);
     }
 
+    // what a cached entry says about its text. Part of the key rather than of the text, so that no
+    // text a caller sends can land on an entry of another kind: releasing a text as an answer says
+    // nothing about the same text arriving as a message, and a tool result is judged by other rules
+    private enum VerdictKind : byte
+    {
+        MessageText,
+        ReleasedAnswer,
+        ToolResult,
+    }
+
     // bounded, first-in-first-out; keyed by a hash so long messages don't pin their text in memory twice
     private sealed class VerdictCache(int capacity)
     {
-        private readonly Dictionary<string, Verdict> _entries = new(StringComparer.Ordinal);
-        private readonly Queue<string> _order = new();
+        private readonly Dictionary<Key, Verdict> _entries = [];
+        private readonly Queue<Key> _order = new();
         private readonly Lock _lock = new();
 
-        public bool TryGet(string text, out Verdict verdict)
+        public bool TryGet(VerdictKind kind, string text, string? qualifier, out Verdict verdict)
         {
-            var key = KeyOf(text);
+            var key = KeyOf(kind, text, qualifier);
             lock (_lock)
             {
                 return _entries.TryGetValue(key, out verdict);
             }
         }
 
-        public void Set(string text, Verdict verdict)
+        public void Set(VerdictKind kind, string text, string? qualifier, Verdict verdict)
         {
-            var key = KeyOf(text);
+            var key = KeyOf(kind, text, qualifier);
             lock (_lock)
             {
                 if (!_entries.ContainsKey(key))
@@ -864,8 +1047,12 @@ public sealed class ChatMessageGuard
             }
         }
 
-        private static string KeyOf(string text) =>
-            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        // the kind and the qualifier (a tool's name) are fields of the key, never text joined to the
+        // hashed text, so the three kinds cannot be made to collide by choosing the text
+        private static Key KeyOf(VerdictKind kind, string text, string? qualifier) =>
+            new(kind, qualifier, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))));
+
+        private readonly record struct Key(VerdictKind Kind, string? Qualifier, string TextHash);
     }
 
     // the policy's rules and violation handler, without the re-ask loop

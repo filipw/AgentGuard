@@ -32,11 +32,15 @@ public static class RemoteClassifierBuilderExtensions
     /// Supports HuggingFace text-classification format (default) and custom simple format.
     /// </summary>
     /// <param name="builder">The policy builder.</param>
-    /// <param name="endpointUrl">URL of the classification endpoint (e.g. "http://localhost:8000/classify").</param>
+    /// <param name="endpointUrl">
+    /// URL of the classification endpoint (e.g. "http://localhost:8000/classify"): absolute, and
+    /// <c>https://</c> unless it is a loopback address.
+    /// </param>
     /// <param name="apiKey">Optional API key for authenticated endpoints.</param>
     /// <param name="modelName">Optional model name for metadata (e.g. "sentinel-v2").</param>
     /// <param name="threshold">Confidence threshold (0.0–1.0). Default: 0.5.</param>
     /// <returns>The builder for chaining.</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="endpointUrl"/> is not such a URL.</exception>
     public static GuardrailPolicyBuilder BlockPromptInjectionWithRemoteClassifier(
         this GuardrailPolicyBuilder builder,
         string endpointUrl,

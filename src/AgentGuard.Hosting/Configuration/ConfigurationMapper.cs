@@ -80,9 +80,12 @@ internal static class ConfigurationMapper
                 break;
 
             case "promptinjection":
-                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.Sensitivity));
-                var sensitivity = ParseEnum<Sensitivity>(rule.Sensitivity, Sensitivity.Medium);
-                builder.BlockPromptInjection(sensitivity);
+                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.Sensitivity), nameof(RuleConfiguration.OnError));
+                builder.AddRule(new PromptInjectionRule(new PromptInjectionOptions
+                {
+                    Sensitivity = ParseEnum<Sensitivity>(rule.Sensitivity, Sensitivity.Medium),
+                    OnError = ParseEnum<ErrorBehavior>(rule.OnError, ErrorBehavior.FailClosed),
+                }));
                 break;
 
             case "piiredaction":
@@ -177,18 +180,20 @@ internal static class ConfigurationMapper
                 break;
 
             case "secrets":
-                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.SecretAction));
+                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.SecretAction), nameof(RuleConfiguration.OnError));
                 builder.DetectSecrets(new SecretsDetectionOptions
                 {
                     Action = ParseEnum<SecretAction>(rule.SecretAction, SecretAction.Block),
+                    OnError = ParseEnum<ErrorBehavior>(rule.OnError, ErrorBehavior.FailClosed),
                 });
                 break;
 
             case "toolcallguardrail":
-                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.Categories));
+                RuleSettings.EnsureOnly(rule, nameof(RuleConfiguration.Categories), nameof(RuleConfiguration.OnError));
                 builder.GuardToolCalls(new ToolCallGuardrailOptions
                 {
                     Categories = ParseEnum<ToolCallInjectionCategory>(rule.Categories, ToolCallInjectionCategory.Default),
+                    OnError = ParseEnum<ErrorBehavior>(rule.OnError, ErrorBehavior.FailClosed),
                 });
                 break;
 
@@ -196,11 +201,13 @@ internal static class ConfigurationMapper
                 RuleSettings.EnsureOnly(
                     rule,
                     nameof(RuleConfiguration.Action),
-                    nameof(RuleConfiguration.StripUnicodeControl));
+                    nameof(RuleConfiguration.StripUnicodeControl),
+                    nameof(RuleConfiguration.OnError));
                 builder.GuardToolResults(new ToolResultGuardrailOptions
                 {
                     Action = ParseEnum<ToolResultAction>(rule.Action, ToolResultAction.Block),
                     StripUnicodeControl = rule.StripUnicodeControl ?? true,
+                    OnError = ParseEnum<ErrorBehavior>(rule.OnError, ErrorBehavior.FailClosed),
                 });
                 break;
 

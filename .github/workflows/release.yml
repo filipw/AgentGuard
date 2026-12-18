@@ -4,9 +4,8 @@ on:
   release:
     types: [published]
 
-permissions:
-  contents: write
-  packages: write
+# each job states what it needs; nothing is granted to the workflow as a whole
+permissions: {}
 
 env:
   DOTNET_NOLOGO: true
@@ -14,28 +13,49 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
 
 jobs:
-  release:
+  # Builds, tests and packs with read access only. This is the job that runs the build targets of
+  # every package the solution restores, so it holds no token that can publish anything.
+  build:
     runs-on: ubuntu-latest
-    environment: release
     permissions:
-      contents: write
-      packages: write
-      id-token: write
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        # the whole history, to check that the release was cut from main
+        fetch-depth: 0
+
+    - name: Check the version and where the tag points
+      id: version
+      # the tag name comes in through the environment, never pasted into the script: a tag may hold
+      # shell syntax
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        version="${TAG#v}"
+        if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+          echo "::error::The release tag is not a version (expected v1.2.3 or v1.2.3-preview.1)."
+          exit 1
+        fi
+
+        git fetch --no-tags origin main
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::The released commit is not on main."
+          exit 1
+        fi
+
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
       with:
         dotnet-version: '10.0.x'
 
-    - name: Extract version from tag
-      id: version
-      run: echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
-
     - name: Build
-      run: dotnet build AgentGuard.slnx --configuration Release
+      run: dotnet build AgentGuard.slnx --configuration Release -p:ContinuousIntegrationBuild=true
 
     - name: Test
       # -m:1 runs the test projects one at a time, as the CI workflow does: several suites check that
@@ -44,36 +64,85 @@ jobs:
       run: dotnet test AgentGuard.slnx --configuration Release --no-build -m:1
 
     - name: Pack
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
       run: |
         dotnet pack AgentGuard.slnx \
           --configuration Release \
           --no-build \
           --output artifacts/packages \
-          -p:PackageVersion=${{ steps.version.outputs.version }}
+          -p:ContinuousIntegrationBuild=true \
+          -p:PackageVersion="$VERSION"
+
+    - name: Upload packages
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: packages
+        path: artifacts/packages
+        if-no-files-found: error
+        retention-days: 7
+
+  # Publishes what the build job packed. The only job that can get a NuGet key, and it runs no code
+  # from the repository: it downloads the packages and pushes them.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+
+    steps:
+    - name: Download packages
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: packages
+        path: artifacts/packages
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+      with:
+        dotnet-version: '10.0.x'
 
     - name: NuGet login (OIDC)
       id: login
-      uses: NuGet/login@v1
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
       with:
         user: ${{ secrets.NUGET_USER }}
 
     - name: Push to NuGet
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
       run: |
         dotnet nuget push "artifacts/packages/*.nupkg" \
-          --api-key ${{ steps.login.outputs.NUGET_API_KEY }} \
+          --api-key "$NUGET_API_KEY" \
           --source https://api.nuget.org/v3/index.json \
           --skip-duplicate
 
     - name: Push symbols to NuGet
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
       run: |
         dotnet nuget push "artifacts/packages/*.snupkg" \
-          --api-key ${{ steps.login.outputs.NUGET_API_KEY }} \
+          --api-key "$NUGET_API_KEY" \
           --source https://api.nuget.org/v3/index.json \
           --skip-duplicate
 
-    - name: Attach packages to GitHub Release
-      uses: softprops/action-gh-release@v2
+  # Attaches the packages to the GitHub release. Write access to the repository, no NuGet key.
+  attach:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download packages
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
-        files: |
-          artifacts/packages/*.nupkg
-          artifacts/packages/*.snupkg
+        name: packages
+        path: artifacts/packages
+
+    - name: Attach packages to the GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: gh release upload "$TAG" artifacts/packages/*.nupkg artifacts/packages/*.snupkg --repo "$GITHUB_REPOSITORY" --clobber

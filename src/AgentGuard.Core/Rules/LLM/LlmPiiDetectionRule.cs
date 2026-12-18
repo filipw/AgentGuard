@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Telemetry;
 using Microsoft.Extensions.AI;
@@ -27,12 +26,22 @@ public sealed class LlmPiiDetectionOptions
     /// <remarks>
     /// <para>
     /// With the check on, the judge's reply only says where the personal data is. It is accepted
-    /// when it is the original with stretches replaced by placeholders - <c>[REDACTED]</c>, any
-    /// other bracketed label, <c>&lt;EMAIL_ADDRESS&gt;</c>, <c>***</c> - and the redacted message is
-    /// then built from the original, so the text that is kept is exactly what was written. A reply
-    /// that changes other text, stops early, returns the message unchanged, or replaces more than
-    /// 256 characters with one placeholder is treated as a failed judgment and handled by the
-    /// rule's <see cref="ErrorBehavior"/>.
+    /// when it is the original with stretches replaced by placeholders - <c>[REDACTED]</c>, a
+    /// label such as <c>[NAME]</c> or <c>[PHONE NUMBER]</c>, <c>&lt;EMAIL_ADDRESS&gt;</c>,
+    /// <c>***</c> - and the redacted message is then built from the original, so the text that is
+    /// kept is exactly what was written. A reply that changes other text, stops early, returns the
+    /// message unchanged, adds a placeholder where nothing was removed, replaces more than 256
+    /// characters with one placeholder (or one run of adjacent placeholders), or replaces more than
+    /// 512 characters plus 64 per placeholder in all, is treated as a failed judgment and handled
+    /// by the rule's <see cref="ErrorBehavior"/>.
+    /// </para>
+    /// <para>
+    /// Only a label counts as a placeholder. A label made of personal-data terms (name, email,
+    /// address, phone, number, account and the like) is kept as the judge wrote it. Any other
+    /// label in capitals - <c>[CUSTOMER REF]</c> - still marks its stretch as redacted but is
+    /// written as <c>[REDACTED]</c>, so the judge cannot put words of its choosing into the
+    /// message. Other bracketed text (<c>[1]</c>, <c>[see below]</c>) is ordinary text and has to
+    /// be in the original.
     /// </para>
     /// <para>
     /// Turn it off only for a custom <see cref="SystemPrompt"/> that redacts in some other way
@@ -58,7 +67,13 @@ public enum PiiAction
 /// Detects and optionally redacts PII using an LLM classifier.
 /// More accurate than regex-based detection for unstructured PII like names, addresses, and contextual identifiers.
 /// </summary>
-public sealed partial class LlmPiiDetectionRule : LlmGuardrailRule
+/// <remarks>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// nothing is known about personal data and nothing can be redacted. The result is an error that
+/// is never quiet: under <see cref="ErrorBehavior.FailOpen"/> the text passes with a warning, and
+/// <see cref="ErrorBehavior.FailClosed"/> blocks it.
+/// </remarks>
+public sealed class LlmPiiDetectionRule : LlmGuardrailRule
 {
     private readonly LlmPiiDetectionOptions _options;
     private readonly string _systemPrompt;
@@ -127,6 +142,12 @@ public sealed partial class LlmPiiDetectionRule : LlmGuardrailRule
         new(ChatRole.System, _systemPrompt),
         new(ChatRole.User, context.Text)
     ];
+
+    // a redacted reply repeats the message, so the room for it grows with the message
+    /// <inheritdoc />
+    protected override int MaxResponseLength(GuardrailContext context) => _options.Action == PiiAction.Redact
+        ? (int)Math.Min(int.MaxValue, DefaultMaxResponseLength + 2L * context.Text.Length)
+        : DefaultMaxResponseLength;
 
     /// <inheritdoc />
     protected override GuardrailResult ParseResponse(string responseText, GuardrailContext context)
@@ -214,12 +235,12 @@ public sealed partial class LlmPiiDetectionRule : LlmGuardrailRule
     {
         message = "";
 
-        var reply = LeadingReasoningBlocks().Replace(responseText, "");
+        var reply = ReasoningTags.SkipLeadingBlocks(responseText);
 
         // a closing tag in front of the marker means the provider dropped the opening tag; the
         // reasoning ends at the first one, so a closing tag inside the message is left alone
-        if (!OpensWithMarker(reply) && ReasoningCloseTag().Match(reply) is { Success: true } closing)
-            reply = reply[(closing.Index + closing.Length)..];
+        if (!OpensWithMarker(reply) && ReasoningTags.TryFindClosing(reply, 0, out var closing))
+            reply = reply[closing.End..];
 
         var head = MarkerHead(reply);
         if (!head.StartsWith(RedactedMarker, StringComparison.OrdinalIgnoreCase))
@@ -266,7 +287,4 @@ public sealed partial class LlmPiiDetectionRule : LlmGuardrailRule
     }
 
     private static bool IsFenced(string text) => IsFenceLine(text.TrimStart());
-
-    [GeneratedRegex(@"\A\s*(?:<(think|thinking|reasoning)\b[^>]*>.*?</\1\s*>\s*)+", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex LeadingReasoningBlocks();
 }

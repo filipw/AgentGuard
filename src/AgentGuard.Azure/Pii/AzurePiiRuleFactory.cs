@@ -33,9 +33,10 @@ namespace AgentGuard.Azure.Pii;
 /// <c>EMAIL_ADDRESS</c>) nor, ignoring case, the Azure category behind one (<c>Person</c>, <c>Email</c>).
 /// </para>
 /// <para>
-/// With <c>FailOpen</c> left on, a failed Azure call lets the text through with what was found
-/// redacted and an error result (<c>IsError</c>) that the pipeline logs and records; with
-/// <c>"FailOpen": false</c> it blocks the text.
+/// A failed Azure call blocks the text unless <c>"FailOpen": true</c> is set. With it, an outage (a
+/// timeout, a 429 or 5xx after the retries, a network error) lets the text through with what the
+/// local recognizers found redacted and an error result (<c>IsError</c>) that the pipeline logs and
+/// records; a failure that will not go away (a 401 or 404, a malformed answer) is thrown even then.
 /// </para>
 /// </remarks>
 public sealed class AzurePiiRuleFactory : IGuardrailRuleFactory
@@ -87,7 +88,7 @@ public sealed class AzurePiiRuleFactory : IGuardrailRuleFactory
             SupportedEntities = entities,
             Domain = ParseDomain(configuration.Domain),
             Timeout = TimeSpan.FromSeconds(configuration.TimeoutSeconds ?? 10),
-            FailOpen = configuration.FailOpen ?? true,
+            FailOpen = configuration.FailOpen ?? false,
             SubscriptionKey = useManagedIdentity ? null : configuration.SubscriptionKey,
             TokenProvider = useManagedIdentity ? CreateManagedIdentityTokenProvider() : null,
         };

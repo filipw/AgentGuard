@@ -876,4 +876,37 @@ public class SecretsDetectionRuleLargeInputTests
         result.IsBlocked.Should().BeTrue();
         result.Reason.Should().Contain(label);
     }
+
+    // the bare password value of the password-first form used to run to the end of the line from
+    // every password key on it and back again; a line of them made the scan run out of time, and the
+    // connection string after it passed as an error
+    [Theory]
+    [InlineData("pwd=x ")]
+    [InlineData("user=alice pwd=**** ")]
+    [InlineData("password=hunter2&user=bob&")]
+    public async Task ShouldDetectAConnectionString_WhenALongLineOfPasswordKeysComesBeforeIt(string filler)
+    {
+        var rule = new SecretsDetectionRule();
+        var text = string.Concat(Enumerable.Repeat(filler, 32_000 / filler.Length))
+            + "\nPassword=RealS3cret99;Server=db.internal;";
+
+        var result = await rule.EvaluateAsync(new GuardrailContext { Text = text, Phase = GuardrailPhase.Output });
+
+        result.IsBlocked.Should().BeTrue();
+        result.IsError.Should().BeFalse("the scan finishes");
+        result.Reason.Should().Contain("connection-string");
+    }
+
+    [Theory]
+    [InlineData("Password=RealS3cret99;Server=db.internal;")]
+    [InlineData("Pwd = RealS3cret99 ; Database=app; Host=db.internal")]
+    [InlineData("Password=\"a;b c\";Server=db.internal;")]
+    public async Task ShouldStillDetectThePasswordFirstForm(string connectionString)
+    {
+        var result = await new SecretsDetectionRule().EvaluateAsync(
+            new GuardrailContext { Text = connectionString, Phase = GuardrailPhase.Output });
+
+        result.IsBlocked.Should().BeTrue();
+        result.Reason.Should().Contain("connection-string");
+    }
 }

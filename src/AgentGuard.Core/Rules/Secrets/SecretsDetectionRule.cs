@@ -103,12 +103,19 @@ public sealed class SecretsDetectionOptions
     public int MinHighEntropyLength { get; init; } = 20;
 
     /// <summary>
-    /// What to do when a pattern cannot finish scanning within its time budget and nothing else was
-    /// found. Default: <see cref="ErrorBehavior.FailOpen"/>, matching the other detection rules. The
-    /// result has <see cref="GuardrailResult.IsError"/> set under every behavior, so an incomplete
-    /// scan is never reported as a clean one.
+    /// What to do when a pattern ran out of its match time budget on the text and nothing else was
+    /// found, so the scan of that text is unfinished. Default: <see cref="ErrorBehavior.FailClosed"/>.
     /// </summary>
-    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailOpen;
+    /// <remarks>
+    /// The rule defaults to blocking: its subject is text somebody else wrote, and whoever writes it
+    /// also chooses its size, so a text built to make a pattern run out of time is exactly the one
+    /// that must not pass unread. Set <see cref="ErrorBehavior.FailOpen"/> or
+    /// <see cref="ErrorBehavior.Warn"/> to let such a text through. The result has
+    /// <see cref="GuardrailResult.IsError"/> set under every behavior, so an incomplete scan is never
+    /// reported as a clean one. When redacting, what was found is still redacted and the result
+    /// carries the error beside the rewritten text.
+    /// </remarks>
+    public ErrorBehavior OnError { get; init; } = ErrorBehavior.FailClosed;
 }
 
 /// <summary>
@@ -123,19 +130,27 @@ public sealed class SecretsDetectionRule : IGuardrailRule
     // the capture group a pattern uses to mark the part of its match that is the secret itself
     private const string SecretGroup = "secret";
 
-    // a quoted value, as the secret: double or single quotes, backslash escapes allowed
+    // a quote as it opens a key or a value: bare, or escaped once or twice over when the JSON it
+    // belongs to is itself a string inside JSON ({"body": "{\"password\": \"...\"}"})
+    private const string OpeningQuote = @"\\{0,3}[""']";
+
+    // a quoted value, as the secret: double or single quotes, backslash escapes allowed - or the
+    // quotes themselves escaped, around a value that then holds no backslash of its own
     private const string QuotedValue =
-        @"(?:""(?<secret>(?:[^""\\\s]|\\.)+)""|'(?<secret>(?:[^'\\\s]|\\.)+)')";
+        @"(?:""(?<secret>(?:[^""\\\s]|\\.)+)""|'(?<secret>(?:[^'\\\s]|\\.)+)'"
+        + @"|(?<vq>\\{1,3}[""'])(?<secret>[^""'\\\s]+)\k<vq>)";
 
     // the user info of a URI: the user name, a colon, and the password up to the last '@' of the
-    // authority (a raw '@' inside the password is common enough), followed by a host
+    // authority (a raw '@' inside the password is common enough), followed by a host. When the
+    // authority holds no '@' the password may be one with a raw '/' in it: then it runs to an '@'
+    // further on that a host follows. That second reading is written as atomic runs without '@' -
+    // one of at most 128 characters and up to three more of 64 - so that a line of "scheme://user:"
+    // openers costs each of them one bounded look ahead and no backtracking (a lazy scan for the
+    // '@' took ten times as long on such a line). IsUriPassword tells such a password from a port
+    // and a path.
     private const string UriUserInfo =
-        @"://(?<user>[^\s:/?#@""'<>`]*):(?<secret>[^\s/?#""'<>`]+)@(?=[^\s/?#@""'<>`])";
-
-    // the password value of a key=value connection string: quoted (which is how a value holding a
-    // ';' has to be written) or bare up to the next ';'
-    private const string ConnectionValue =
-        @"(?:""(?<secret>[^""\r\n]{1,512})""|'(?<secret>[^'\r\n]{1,512})'|(?<secret>[^;\r\n""']*[^;\s""']))";
+        @"://(?<user>[^\s:/?#@""'<>`]*):(?:(?<secret>[^\s/?#""'<>`]+)@(?=[^\s/?#@""'<>`])"
+        + @"|(?<secret>(?>[^\s?#@""'<>`]{1,128})(?:@(?>[^\s?#@""'<>`]{1,64})){0,3}?)@(?=[^\s/?#@""'<>`]{1,255}(?:[\s/?#""'<>`]|$)))";
 
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
@@ -147,6 +162,12 @@ public sealed class SecretsDetectionRule : IGuardrailRule
     /// <param name="options">Categories, action and custom patterns. Defaults when null.</param>
     /// <exception cref="ArgumentException"><c>MinHighEntropyLength</c> is below 8.</exception>
     public SecretsDetectionRule(SecretsDetectionOptions? options = null)
+        : this(options, RegexTimeout)
+    {
+    }
+
+    // lets a test give the high-entropy check a budget it cannot meet
+    internal SecretsDetectionRule(SecretsDetectionOptions? options, TimeSpan highEntropyTimeout)
     {
         _options = options ?? new();
 
@@ -156,7 +177,7 @@ public sealed class SecretsDetectionRule : IGuardrailRule
         _patterns = BuildPatterns();
 
         _highEntropy = _options.Categories.HasFlag(SecretCategory.GenericHighEntropy)
-            ? new HighEntropyDetector(_options.MinHighEntropyLength, RegexTimeout)
+            ? new HighEntropyDetector(_options.MinHighEntropyLength, highEntropyTimeout)
             : null;
 
         // compiled patterns generate IL on first use; pay it here, not on the first request
@@ -205,7 +226,8 @@ public sealed class SecretsDetectionRule : IGuardrailRule
 
             if (Scan(pattern, modified, replacement, out var rewritten, out var incomplete))
             {
-                detected.Add(pattern.Label);
+                if (!detected.Contains(pattern.Label))
+                    detected.Add(pattern.Label);
                 modified = rewritten;
             }
 
@@ -213,10 +235,16 @@ public sealed class SecretsDetectionRule : IGuardrailRule
                 timedOut++;
         }
 
-        if (_highEntropy is not null && _highEntropy.Scan(modified, replacement, out var withoutTokens))
+        if (_highEntropy is not null)
         {
-            detected.Add("high-entropy-string");
-            modified = withoutTokens;
+            if (_highEntropy.Scan(modified, replacement, out var withoutTokens, out var unfinished))
+            {
+                detected.Add("high-entropy-string");
+                modified = withoutTokens;
+            }
+
+            // a part of the text the check could not read is a part nothing was looked for in
+            timedOut += unfinished;
         }
 
         if (detected.Count == 0)
@@ -288,17 +316,12 @@ public sealed class SecretsDetectionRule : IGuardrailRule
 
         try
         {
-            for (var match = pattern.Pattern.Match(text); match.Success; match = match.NextMatch())
+            foreach (var (start, length) in Secrets(pattern, text))
             {
-                if (pattern.Accept is not null && !pattern.Accept(match))
-                    continue;
-
                 found = true;
                 if (replacement is null)
                     break;
 
-                var secret = match.Groups[SecretGroup];
-                var (start, length) = secret.Success ? (secret.Index, secret.Length) : (match.Index, match.Length);
                 builder ??= new StringBuilder(text.Length);
                 builder.Append(text, copied, start - copied).Append(replacement);
                 copied = start + length;
@@ -314,6 +337,28 @@ public sealed class SecretsDetectionRule : IGuardrailRule
             rewritten = builder.Append(text, copied, text.Length - copied).ToString();
 
         return found;
+    }
+
+    // where the secrets a pattern finds are, in order: what its own scan reports, or for each match
+    // its Accept check lets through the secret group when the pattern has one, else the whole match
+    private static IEnumerable<(int Start, int Length)> Secrets(SecretPattern pattern, string text)
+    {
+        if (pattern.Find is not null)
+        {
+            foreach (var secret in pattern.Find(text, pattern.Pattern))
+                yield return secret;
+
+            yield break;
+        }
+
+        for (var match = pattern.Pattern.Match(text); match.Success; match = match.NextMatch())
+        {
+            if (pattern.Accept is not null && !pattern.Accept(match))
+                continue;
+
+            var secret = match.Groups[SecretGroup];
+            yield return secret.Success ? (secret.Index, secret.Length) : (match.Index, match.Length);
+        }
     }
 
     private List<SecretPattern> BuildPatterns()
@@ -379,10 +424,11 @@ public sealed class SecretsDetectionRule : IGuardrailRule
             // quoted keys with a quoted value, as in JSON, YAML flow maps and Python or JS literals
             // ("password": "...", 'client_secret': '...'). A key name ending in a secret-like word,
             // or exactly "token" (so "next_page_token" is not a secret); the name is at most 40
-            // characters, which keeps the scan linear. Only the value is replaced.
+            // characters, which keeps the scan linear. Only the value is replaced. The quotes may be
+            // escaped: JSON carried as a string inside JSON is where a tool result holds its secrets.
             p.Add(new("secret-field",
                 Compile(
-                    @"(?<q>[""'])(?<name>[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret"
+                    @"(?<q>" + OpeningQuote + @")(?<name>[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret"
                     + @"|(?:api|secret|private|access|signing|encryption|master)[_-]?key"
                     + @"|(?:access|auth|refresh|api|bearer|session|oauth|bot|id)[_-]?token)|token)\k<q>"
                     + @"[^\S\r\n]*(?::|=>?)[^\S\r\n]*" + QuotedValue,
@@ -391,9 +437,11 @@ public sealed class SecretsDetectionRule : IGuardrailRule
 
             // Generic API key patterns (api_key=..., apikey:..., x-api-key:...)
             // Only the value is replaced. A value that reads as code or as a placeholder is not a key:
-            // "apiKey: process.env.OPENAI_API_KEY", "api_key=your-api-key-goes-here".
+            // "apiKey: process.env.OPENAI_API_KEY", "api_key=your-api-key-goes-here". A key starts
+            // with twenty characters of the usual alphabet and ends where the value does - at
+            // whitespace, a quote or a delimiter - so a '!' or '$' in it does not leave its tail behind.
             p.Add(new("api-key",
-                Compile(@"(?i)(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|bearer)\s*[:=]\s*[""']?(?<secret>[A-Za-z0-9_\-./+=]{20,})[""']?"),
+                Compile(@"(?i)(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|bearer)\s*[:=]\s*[""']?(?<secret>[A-Za-z0-9_\-./+=]{20,}[^\s""'`&,;<>()\[\]{}\\]*)[""']?"),
                 Accept: m => IsToken(m.Groups[SecretGroup].ValueSpan)));
             p.Add(new("bearer-token",
                 Compile(@"(?i)Bearer\s+(?<secret>[A-Za-z0-9_\-./+=]{20,})"),
@@ -404,28 +452,13 @@ public sealed class SecretsDetectionRule : IGuardrailRule
 
         if (c.HasFlag(SecretCategory.ConnectionString))
         {
-            // key=value connection strings (SQL Server, PostgreSQL, MySQL): a host key, then a
-            // password key after up to 20 further ';'-terminated segments on the same line or the
-            // next. A segment that starts another host key ends the search, so a run of connection
-            // strings is scanned once and a password is never attributed to an earlier one. Only the
-            // password value is replaced.
+            // key=value connection strings (SQL Server, PostgreSQL, MySQL, ODBC): a password key
+            // with a host key in reach before or after it. Only the password values are replaced,
+            // every one of them. See ConnectionStringPasswords for why this is not a pattern.
             p.Add(new("connection-string",
-                Compile(
-                    // a segment is at most 512 characters: without the bound, a line of host keys and
-                    // no ';' is rescanned to its end from every one of them
-                    @"(?<![A-Za-z0-9])(?:Server|Data[^\S\r\n]+Source|Host|Hostname)[^\S\r\n]*=[^;\r\n]{0,512};(?:\r?\n)?"
-                    + @"(?:(?![^\S\r\n]*(?:Server|Data[^\S\r\n]+Source|Host|Hostname)[^\S\r\n]*=)[^;\r\n]{0,512};(?:\r?\n)?){0,20}?[^\S\r\n]*(?:Password|Pwd)[^\S\r\n]*=[^\S\r\n]*"
-                    + ConnectionValue,
-                    RegexOptions.IgnoreCase),
-                Accept: m => IsSecretValue(m.Groups[SecretGroup].ValueSpan, minLength: 1)));
-
-            // the same with the password ahead of the host key ("Password=...;Server=...")
-            p.Add(new("connection-string",
-                Compile(
-                    @"(?<![A-Za-z0-9])(?:Password|Pwd)[^\S\r\n]*=[^\S\r\n]*" + ConnectionValue
-                    + @"[""']?[^\S\r\n]*;[^\r\n]{0,512}?(?<![A-Za-z0-9])(?:Server|Data[^\S\r\n]+Source|Host|Hostname)[^\S\r\n]*=",
-                    RegexOptions.IgnoreCase),
-                Accept: m => IsSecretValue(m.Groups[SecretGroup].ValueSpan, minLength: 1)));
+                Compile(ConnectionStringPasswords.KeyPattern, RegexOptions.IgnoreCase),
+                Find: static (text, keys) => ConnectionStringPasswords.Find(
+                    text, keys, static value => IsSecretValue(value, minLength: 1))));
 
             // Azure Service Bus, Event Hubs and Storage connection strings carry the key itself
             p.Add(new("connection-string",
@@ -437,13 +470,13 @@ public sealed class SecretsDetectionRule : IGuardrailRule
             // only the password is replaced; the user name and host stay
             p.Add(new("mongodb-uri",
                 Compile(@"(?<![A-Za-z0-9+.-])mongodb(?:\+srv)?" + UriUserInfo, RegexOptions.IgnoreCase),
-                Accept: m => IsSecretValue(m.Groups[SecretGroup].ValueSpan, minLength: 1)));
+                Accept: m => IsUriPassword(m.Groups[SecretGroup].ValueSpan)));
             p.Add(new("redis-uri",
                 Compile(@"(?<![A-Za-z0-9+.-])rediss?" + UriUserInfo, RegexOptions.IgnoreCase),
-                Accept: m => IsSecretValue(m.Groups[SecretGroup].ValueSpan, minLength: 1)));
+                Accept: m => IsUriPassword(m.Groups[SecretGroup].ValueSpan)));
             p.Add(new("connection-uri",
                 Compile(@"(?<![A-Za-z0-9+.-])(?!mongodb(?:\+srv)?://|rediss?://)[A-Za-z][A-Za-z0-9+.-]{0,30}" + UriUserInfo, RegexOptions.IgnoreCase),
-                Accept: m => IsSecretValue(m.Groups[SecretGroup].ValueSpan, minLength: 1)));
+                Accept: m => IsUriPassword(m.Groups[SecretGroup].ValueSpan)));
         }
 
         // Custom patterns
@@ -469,6 +502,26 @@ public sealed class SecretsDetectionRule : IGuardrailRule
         && !value.Contains("://", StringComparison.Ordinal);
 
     /// <summary>
+    /// Whether what stands in a URI's password position is one. A password with a <c>/</c> in it is
+    /// only found where the authority held no <c>@</c>, and there the same shape is far more often
+    /// a port and a path with an <c>@</c> further on (<c>http://host:8080/users/jo@example.com</c>,
+    /// <c>http://[::1]:5173/@vite/client</c>, <c>http://host:{port}/@me</c>).
+    /// </summary>
+    private static bool IsUriPassword(ReadOnlySpan<char> value)
+    {
+        if (!IsSecretValue(value, minLength: 1))
+            return false;
+
+        var slash = value.IndexOf('/');
+        if (slash < 0)
+            return true;
+
+        var head = value[..slash];
+        var port = head[(head.LastIndexOf(':') + 1)..];
+        return !port.IsEmpty && port.ContainsAnyExceptInRange('0', '9') && !SecretValues.IsPlaceholder(port);
+    }
+
+    /// <summary>
     /// Whether a value assigned to an API key or sent as a bearer token is a token rather than a
     /// placeholder or a piece of code: a variable, a property path, a function name.
     /// </summary>
@@ -486,5 +539,14 @@ public sealed class SecretsDetectionRule : IGuardrailRule
     /// <param name="Pattern">The pattern.</param>
     /// <param name="RequiredContext">When set, the pattern only runs if this also matches somewhere in the text.</param>
     /// <param name="Accept">When set, the matches it rejects are not secrets.</param>
-    private sealed record SecretPattern(string Label, Regex Pattern, Regex? RequiredContext = null, Func<Match, bool>? Accept = null);
+    /// <param name="Find">
+    /// When set, the scan itself: given the text and <paramref name="Pattern"/>, where the secrets are,
+    /// in order. It lets a match timeout escape like a pattern does.
+    /// </param>
+    private sealed record SecretPattern(
+        string Label,
+        Regex Pattern,
+        Regex? RequiredContext = null,
+        Func<Match, bool>? Accept = null,
+        Func<string, Regex, List<(int Start, int Length)>>? Find = null);
 }

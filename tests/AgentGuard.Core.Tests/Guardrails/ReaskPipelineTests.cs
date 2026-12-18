@@ -1,6 +1,7 @@
 using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Builders;
 using AgentGuard.Core.Guardrails;
+using AgentGuard.Core.Rules.LLM;
 using FluentAssertions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -307,6 +308,46 @@ public class ReaskPipelineTests
         var act = () => new GuardrailPolicyBuilder().EnableReask(Mock.Of<IChatClient>(), o => o.MaxAttempts = -1);
 
         act.Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    // a judge rule keeps its own words out of Reason, which is logged and exported; the model being
+    // re-asked wrote the text and needs them to know what to change
+    [Fact]
+    public async Task ShouldTellTheModelWhatTheJudgeObjectedTo_WhenTheReasonIsAFixedSentence()
+    {
+        var rule = new TestRule("policy", GuardrailPhase.Output, ctx => ValueTask.FromResult(ctx.Text.Contains("bad")
+            ? GuardrailResult.Blocked("Response violates the output policy.") with
+            {
+                Metadata = new Dictionary<string, object> { [LlmOutputPolicyRule.ViolationReasonKey] = "recommends\na competitor" }
+            }
+            : GuardrailResult.Passed()));
+
+        IEnumerable<ChatMessage>? asked = null;
+        var chatClient = new Mock<IChatClient>();
+        chatClient.Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions, CancellationToken>((messages, _, _) => asked = messages.ToList())
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, "good response")));
+
+        var policy = new GuardrailPolicy("t", [rule], reaskOptions: new ReaskOptions { MaxAttempts = 1 }, reaskChatClient: chatClient.Object);
+        var pipeline = new GuardrailPipeline(policy, NullLogger<GuardrailPipeline>.Instance);
+
+        var result = await pipeline.RunAsync(OutputCtx("bad response"));
+
+        result.WasReasked.Should().BeTrue();
+        asked!.First().Text.Should().Contain("Response violates the output policy: recommends a competitor");
+    }
+
+    [Fact]
+    public void ShouldKeepTheReasonAndClipTheDetail_WhenBuildingTheReaskReason()
+    {
+        GuardrailPipeline.ReaskReason(null).Should().Be("Output was blocked by a guardrail.");
+        GuardrailPipeline.ReaskReason(GuardrailResult.Blocked("plain reason")).Should().Be("plain reason");
+
+        var longDetail = GuardrailResult.Blocked("Response contains a claim the conversation does not support.") with
+        {
+            Metadata = new Dictionary<string, object> { [LlmGroundednessRule.UngroundedClaimKey] = new string('x', 5_000) }
+        };
+        GuardrailPipeline.ReaskReason(longDetail).Length.Should().BeLessThan(600);
     }
 
     private class TestRule(string name, GuardrailPhase phase, Func<GuardrailContext, ValueTask<GuardrailResult>> eval) : IGuardrailRule

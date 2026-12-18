@@ -168,10 +168,11 @@ public class ContentSafetyRuleTests
 
         var result = await rule.EvaluateAsync(Ctx("text with badword"));
         result.IsBlocked.Should().BeTrue();
-        result.Reason.Should().Contain("profanity");
-        result.Reason.Should().Contain("badword");
+        result.Reason.Should().Be("Content matched a configured blocklist.");
         result.Metadata.Should().NotBeNull();
-        result.Metadata!["blocklistName"].Should().Be("profanity");
+        result.Metadata![ContentSafetyRule.BlocklistNameKey].Should().Be("profanity");
+        result.Metadata[ContentSafetyRule.BlocklistItemTextKey].Should().Be("badword");
+        result.Metadata[ContentSafetyRule.TotalMatchesKey].Should().Be(1);
     }
 
     [Fact]
@@ -205,7 +206,8 @@ public class ContentSafetyRuleTests
         var result = await rule.EvaluateAsync(Ctx("I use AcmeCorp products"));
         result.IsBlocked.Should().BeTrue();
         // Should be the blocklist reason, not the category reason
-        result.Reason.Should().Contain("competitors");
+        result.Reason.Should().Contain("blocklist").And.NotContain("Violence");
+        result.Metadata![ContentSafetyRule.BlocklistNameKey].Should().Be("competitors");
     }
 
     // Backward compatibility: classifiers that only implement AnalyzeAsync still work

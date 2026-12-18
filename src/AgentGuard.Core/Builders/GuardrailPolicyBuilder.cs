@@ -268,7 +268,7 @@ public sealed class GuardrailPolicyBuilder
     /// Adds tool result guardrails that inspect incoming tool call results for indirect
     /// prompt injection. Detects hidden instructions, role markers, encoding tricks, and
     /// social engineering in content returned by tools (emails, documents, API responses).
-    /// Place tool results in <c>GuardrailContext.Properties["ToolResults"]</c> as <c>IReadOnlyList&lt;ToolResultEntry&gt;</c>.
+    /// Place tool results in <c>GuardrailContext.Properties["ToolResults"]</c> as any sequence of <c>ToolResultEntry</c>.
     /// </summary>
     public GuardrailPolicyBuilder GuardToolResults(ToolResultGuardrailOptions? options = null)
     {
