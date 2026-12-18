@@ -278,12 +278,14 @@ public partial class PiiReversibleRedactionRestoreTests
         var (agent, _) = BuildSessionAgent(RecallEmail);
         var session = await agent.CreateSessionAsync();
         await RunAsync(agent, Request, session, streaming);
-        var token = PiiTokenRegistry.Read(session).Should().ContainSingle().Subject;
+        var recorded = PiiTokenRegistry.Read(session).Should().ContainSingle().Subject;
+        var token = recorded.Token;
 
-        PiiTokenRegistry.Record(session, Enumerable.Range(0, PiiTokenRegistry.Capacity).Select(i => AesCipher.Encrypt(KeyBytes, $"user{i}")));
+        PiiTokenRegistry.Record(session, Enumerable.Range(0, PiiTokenRegistry.Capacity)
+            .Select(i => KeyValuePair.Create(AesCipher.Encrypt(KeyBytes, $"user{i}", "PERSON"), new PiiToken("PERSON", $"user{i}"))));
         var answer = await RunAsync(agent, "what is my email?", session, streaming);
 
-        PiiTokenRegistry.Read(session).Should().HaveCount(PiiTokenRegistry.Capacity).And.NotContain(token);
+        PiiTokenRegistry.Read(session).Should().HaveCount(PiiTokenRegistry.Capacity).And.NotContain(recorded);
         answer.Should().Be($"Your email is {token}.");
     }
 
@@ -293,10 +295,10 @@ public partial class PiiReversibleRedactionRestoreTests
     public async Task ShouldLeaveRecordedToken_WhenTheKeyCannotDecryptIt(bool streaming)
     {
         // recorded for the session, but encrypted with a key the agent no longer uses
-        var stale = AesCipher.Encrypt(OtherKeyBytes, "mallory@example.com");
+        var stale = AesCipher.Encrypt(OtherKeyBytes, "mallory@example.com", "EMAIL_ADDRESS");
         var (agent, _) = BuildSessionAgent((_, _) => $"Your code is {stale}, and x{stale}.");
         var session = await agent.CreateSessionAsync();
-        PiiTokenRegistry.Record(session, [stale]);
+        PiiTokenRegistry.Record(session, [KeyValuePair.Create(stale, new PiiToken("EMAIL_ADDRESS", "mallory@example.com"))]);
 
         var answer = await RunAsync(agent, "what is my code?", session, streaming);
 
@@ -398,7 +400,7 @@ public partial class PiiReversibleRedactionRestoreTests
 
         updates.Should().HaveCount(3);
         updates[0].Text.Should().Be("Your email is ");
-        updates[1].Text.Should().MatchRegex("^A[Q-Za-f][A-Za-z0-9_-]{23}$", "the unfinished token goes out as it was, before the event");
+        updates[1].Text.Should().MatchRegex("^A[g-v][A-Za-z0-9_-]{23}$", "the unfinished token goes out as it was, before the event");
         updates[2].Text.Should().Be("Sorry, I can't share that.");
         updates[2].AdditionalProperties.Should().ContainKey(AgentGuardMiddlewareExtensions.GuardrailEventPropertyKey);
     }
@@ -458,7 +460,7 @@ public partial class PiiReversibleRedactionRestoreTests
     private static string EchoLastUserMessage(IReadOnlyList<ChatMessage> messages, int call) =>
         $"You said: {messages.Last(m => m.Role == ChatRole.User).Text}";
 
-    [GeneratedRegex("A[Q-Za-f][A-Za-z0-9_-]{37,}")]
+    [GeneratedRegex("A[g-v][A-Za-z0-9_-]{37,}")]
     private static partial Regex TokenPattern();
 
     private static string TokenIn(string text) =>

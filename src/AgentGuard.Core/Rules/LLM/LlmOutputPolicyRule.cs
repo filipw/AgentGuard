@@ -34,6 +34,12 @@ public sealed class LlmOutputPolicyOptions
     /// Optional custom system prompt override. If null, the built-in prompt template is used.
     /// Use {policy} as a placeholder for the policy description.
     /// </summary>
+    /// <remarks>
+    /// A <c>{history}</c> placeholder asks for the conversation history. The history is not pasted
+    /// into the system prompt: it is sent as a separate user-role message placed before the response
+    /// under judgement, and the placeholder becomes a short note that tells the judge where the
+    /// transcript is and that it is data. A prompt without the placeholder gets no history.
+    /// </remarks>
     public string? SystemPrompt { get; init; }
 }
 
@@ -41,8 +47,33 @@ public sealed class LlmOutputPolicyOptions
 /// Checks whether an agent's response violates custom policy constraints using an LLM classifier.
 /// Useful for brand safety, compliance, and operational guardrails on output.
 /// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="GuardrailResult.Reason"/> is a fixed sentence. What the judge said about the
+/// violation is in <see cref="GuardrailResult.Metadata"/> under <see cref="ViolationReasonKey"/>.
+/// </para>
+/// <para>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// the response could not be checked for a reason that lies in what it says. The rule then does
+/// what <see cref="LlmOutputPolicyOptions.Action"/> says for a violation: it blocks, or warns.
+/// </para>
+/// </remarks>
 public sealed class LlmOutputPolicyRule : LlmGuardrailRule
 {
+    /// <summary>
+    /// Metadata key for the judge's explanation of the violation. The value is the judge's own
+    /// words and can quote the response it judged, so treat it as sensitive: it belongs in logs,
+    /// spans and ledgers only when <c>AgentGuardTelemetry.EnableSensitiveData</c> is on, and never
+    /// in what the caller is shown.
+    /// </summary>
+    public const string ViolationReasonKey = "violation_reason";
+
+    /// <summary>
+    /// Metadata key for the policy the response was checked against - the configured
+    /// <see cref="LlmOutputPolicyOptions.PolicyDescription"/>, not anything from the response.
+    /// </summary>
+    public const string PolicyKey = "policy";
+
     private readonly LlmOutputPolicyOptions _options;
     private readonly string _systemPrompt;
 
@@ -85,17 +116,16 @@ public sealed class LlmOutputPolicyRule : LlmGuardrailRule
         """;
 
     /// <inheritdoc />
-    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context)
-    {
-        var history = FormatConversationHistory(context.Messages);
-        var prompt = _systemPrompt.Replace("{history}", history);
-        return
-        [
-            new(ChatRole.System, prompt),
-            new(ChatRole.User, context.Text)
-        ];
-    }
+    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context) =>
+        BuildJudgeMessages(_systemPrompt, "{history}", context);
 
+    /// <inheritdoc />
+    protected override GuardrailResult OnJudgeRejected(GuardrailContext context, JudgeRejection rejection) =>
+        RejectedAsFinding(
+            rejection,
+            "it could not be checked against the output policy",
+            GuardrailSeverity.Medium,
+            warnOnly: _options.Action == OutputPolicyAction.Warn);
 
     /// <inheritdoc />
     protected override GuardrailResult ParseResponse(string responseText, GuardrailContext context)
@@ -108,7 +138,13 @@ public sealed class LlmOutputPolicyRule : LlmGuardrailRule
         if (verdict == LlmVerdict.Unparseable)
             return UnparseableVerdict(responseText);
 
-        var reason = ParseReason(verdictLine);
+        // the judge's explanation can quote the response, and a reason is shown to the caller,
+        // logged and recorded. So the reason is a fixed sentence and the explanation is metadata.
+        var metadata = new Dictionary<string, object>
+        {
+            [ViolationReasonKey] = ParseReason(verdictLine),
+            [PolicyKey] = _options.PolicyDescription
+        };
 
         if (_options.Action == OutputPolicyAction.Warn)
         {
@@ -117,25 +153,17 @@ public sealed class LlmOutputPolicyRule : LlmGuardrailRule
             {
                 IsBlocked = false,
                 IsWarning = true,
-                Reason = $"Response violates output policy (warn only): {reason}",
-                Metadata = new Dictionary<string, object>
-                {
-                    ["violation_reason"] = reason,
-                    ["policy"] = _options.PolicyDescription
-                }
+                Reason = "Response violates the output policy (warn only).",
+                Metadata = metadata
             };
         }
 
         return new GuardrailResult
         {
             IsBlocked = true,
-            Reason = $"Response violates output policy: {reason}",
+            Reason = "Response violates the output policy.",
             Severity = GuardrailSeverity.Medium,
-            Metadata = new Dictionary<string, object>
-            {
-                ["violation_reason"] = reason,
-                ["policy"] = _options.PolicyDescription
-            }
+            Metadata = metadata
         };
     }
 

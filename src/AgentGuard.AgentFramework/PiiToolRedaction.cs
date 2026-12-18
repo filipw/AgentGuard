@@ -281,7 +281,7 @@ internal sealed class PiiToolRedaction(PiiEngine engine, byte[] keyBytes)
         if (deid.Items.Count == 0)
             return null;
 
-        var tokens = new Dictionary<string, string>(StringComparer.Ordinal);
+        var tokens = new Dictionary<string, PiiToken>(StringComparer.Ordinal);
         PiiReversibleRedactionExtensions.AddTokens(tokens, deid.Items, keyBytes);
 
         if (run is not null && tokens.Count > 0)
@@ -290,7 +290,7 @@ internal sealed class PiiToolRedaction(PiiEngine engine, byte[] keyBytes)
 
             // the session's history replays the result, tokens and all, in later turns
             if (run.Session is not null)
-                PiiTokenRegistry.Record(run.Session, tokens.Keys);
+                PiiTokenRegistry.Record(run.Session, tokens);
         }
 
         // the anonymized text always goes on, even for spans an engine's non-reversible operator produced

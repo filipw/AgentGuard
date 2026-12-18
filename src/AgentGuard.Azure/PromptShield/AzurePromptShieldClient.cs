@@ -21,22 +21,45 @@ public sealed record PromptShieldResult
     public IReadOnlyList<bool> DocumentAttacksDetected { get; init; } = [];
 
     /// <summary>
-    /// True when an API call failed (error, timeout, retry exhaustion, or a success response without
-    /// the analysis the request asked for) and none of the calls that did complete detected an attack.
+    /// True when the input was not analyzed in full and none of the calls that did complete detected
+    /// an attack: an API call failed (the service is unreachable, answers 408, 429 or 5xx, the
+    /// analysis ran out of time, or a success response lacks the analysis the request asked for), or
+    /// the input was too long (<see cref="InputTooLong"/>).
     /// The result is a fail-open default, not an actual classification.
     /// An attack that was detected is reported as such even when a later call failed, because the
     /// missing analysis could not have cleared it.
     /// </summary>
     public bool IsError { get; init; }
+
+    /// <summary>
+    /// True when the input needs more requests than <see cref="AzureAnalysisLimits.MaxRequests"/>
+    /// allows. Nothing was sent and nothing was analyzed, so <see cref="IsError"/> is set as well;
+    /// <see cref="AzurePromptShieldRule"/> blocks such input as too long.
+    /// </summary>
+    public bool InputTooLong { get; init; }
 }
 
 /// <summary>
 /// Lightweight HTTP client for the Azure Content Safety Prompt Shield API
 /// (<c>/contentsafety/text:shieldPrompt</c>).
 /// Detects user prompt attacks (jailbreaks) and document attacks (indirect injection).
-/// Input over the service's per-request limits is analyzed in several requests rather than rejected.
-/// Fails open on errors.
+/// Input over the service's per-request limits is analyzed in several requests rather than rejected,
+/// up to <see cref="AzureAnalysisLimits.MaxRequests"/> of them and within
+/// <see cref="AzureAnalysisLimits.Timeout"/>.
 /// </summary>
+/// <remarks>
+/// A failure that can pass - the service is unreachable, throttles (429), answers 408 or 5xx, or the
+/// analysis runs out of time - comes back as <see cref="PromptShieldResult.IsError"/>. A failure
+/// that will not go away by itself - any other 4xx answer (a wrong key or endpoint, a rejected
+/// request) or a redirect - is thrown as <see cref="HttpRequestException"/>: reported like an
+/// outage it would let every prompt through from then on.
+/// <para>
+/// The client this class creates does not follow redirects, so the subscription key is never
+/// re-sent to wherever the endpoint points. An <see cref="HttpClient"/> passed in stays the
+/// caller's, with whatever its handler does; turn <c>AllowAutoRedirect</c> off on it for the same
+/// protection.
+/// </para>
+/// </remarks>
 public sealed partial class AzurePromptShieldClient : IDisposable
 {
     private const string ApiVersion = "2024-09-01";
@@ -55,6 +78,7 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     private readonly bool _ownsHttpClient;
     private readonly string _endpoint;
     private readonly string _apiKey;
+    private readonly AzureAnalysisLimits _limits;
 
     private static readonly TimeSpan DefaultRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(10);
@@ -69,16 +93,31 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     /// <summary>
     /// Creates a new client targeting the specified Azure Content Safety endpoint.
     /// </summary>
-    /// <param name="endpoint">The Azure Content Safety endpoint URL (e.g. https://my-resource.cognitiveservices.azure.com/).</param>
+    /// <param name="endpoint">
+    /// The Azure Content Safety endpoint URL (e.g. https://my-resource.cognitiveservices.azure.com/):
+    /// absolute and <c>https://</c>; <c>http://</c> is accepted for a loopback address only.
+    /// </param>
     /// <param name="apiKey">The API key for the Content Safety resource.</param>
-    /// <param name="httpClient">Optional pre-configured HttpClient. If null, a new one is created.</param>
+    /// <param name="httpClient">
+    /// Optional pre-configured HttpClient, which stays the caller's: it is neither reconfigured nor
+    /// disposed. If null, a new one is created that does not follow redirects.
+    /// </param>
     /// <param name="logger">Optional logger.</param>
+    /// <param name="limits">How many requests one analysis may make and how long it may take. Defaults when null.</param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="endpoint"/> is not such a URL, or <paramref name="apiKey"/> is blank.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when a value in <paramref name="limits"/> is out of range.</exception>
     public AzurePromptShieldClient(
         string endpoint, string apiKey,
         HttpClient? httpClient = null,
-        ILogger<AzurePromptShieldClient>? logger = null)
+        ILogger<AzurePromptShieldClient>? logger = null,
+        AzureAnalysisLimits? limits = null)
     {
         _logger = logger ?? NullLogger<AzurePromptShieldClient>.Instance;
+
+        // everything is checked before a client of our own exists to be left behind
+        endpoint = AzureHttp.RequireEndpoint(endpoint, nameof(endpoint));
+        apiKey = AzureHttp.RequireApiKey(apiKey, nameof(apiKey));
+        _limits = AzureAnalysisLimits.Validated(limits, nameof(limits));
 
         if (httpClient is not null)
         {
@@ -87,7 +126,7 @@ public sealed partial class AzurePromptShieldClient : IDisposable
         }
         else
         {
-            _httpClient = new HttpClient();
+            _httpClient = AzureHttp.CreateClient();
             _ownsHttpClient = true;
         }
 
@@ -96,9 +135,12 @@ public sealed partial class AzurePromptShieldClient : IDisposable
         // BaseAddress ??= silently ignored the configured endpoint when one was already set, and
         // TryAddWithoutValidation appended a second subscription-key header for every additional
         // instance built over the same client.
-        _endpoint = endpoint.TrimEnd('/');
+        _endpoint = endpoint;
         _apiKey = apiKey;
     }
+
+    /// <summary>The limits one analysis runs under.</summary>
+    internal AzureAnalysisLimits Limits => _limits;
 
     /// <summary>
     /// Analyzes a user prompt for prompt injection attacks.
@@ -119,19 +161,38 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     /// not sent. A response is only a verdict when it holds an <c>attackDetected</c> value for the
     /// prompt and for every document sent; a success response without them (an empty or error-shaped
     /// body, fewer document analyses than documents) counts as a failed request. When a request fails
-    /// the remaining ones are skipped, and the result is an error unless an attack was already detected. Cancellation of <paramref name="cancellationToken"/> is never a
+    /// the remaining ones are skipped, and the result is an error unless an attack was already detected.
+    /// Input that needs more than <see cref="AzureAnalysisLimits.MaxRequests"/> requests is not sent:
+    /// the result has <see cref="PromptShieldResult.InputTooLong"/> set. The whole analysis has
+    /// <see cref="AzureAnalysisLimits.Timeout"/> to finish, and running out of it is a failed request.
+    /// Cancellation of <paramref name="cancellationToken"/> is never a
     /// failure: it throws <see cref="OperationCanceledException"/>, whatever exception the request
     /// that was under way ends with.
     /// </remarks>
+    /// <exception cref="HttpRequestException">
+    /// Thrown when the service answers with a redirect or a 4xx status other than 408 and 429 and no
+    /// attack was detected before: the configuration is wrong, which is not an outage to fail open on.
+    /// </exception>
     public async ValueTask<PromptShieldResult> AnalyzeAsync(
         string userPrompt, IReadOnlyList<string>? documents = null,
         CancellationToken cancellationToken = default)
     {
         documents ??= [];
 
-        var promptWindows = TextChunker.SplitToStrings(userPrompt, MaxPromptLength, ChunkOverlap).ToList();
-        var documentBatches = BatchDocuments(documents);
+        // no further than one past the limit: an oversized input is not copied window by window
+        // just to be turned away
+        var promptWindows = TextChunker.SplitToStrings(userPrompt, MaxPromptLength, ChunkOverlap).Take(_limits.CountUpTo).ToList();
+        var documentBatches = BatchDocuments(documents, _limits.CountUpTo);
         var requestCount = Math.Max(promptWindows.Count, documentBatches.Count);
+
+        // input the limit does not cover is not sent at all: the requests within the limit could not
+        // clear it, and it is the sender who chooses how long it is
+        if (_limits.IsOver(requestCount))
+        {
+            LogInputTooLong(_logger, _limits.MaxRequests);
+            return new PromptShieldResult { IsError = true, InputTooLong = true };
+        }
+
         if (requestCount > 1)
             LogSplitAnalysis(_logger, requestCount);
 
@@ -139,9 +200,18 @@ public sealed partial class AzurePromptShieldClient : IDisposable
         var documentAttacksDetected = new bool[documents.Count];
         var failed = false;
 
+        using var deadline = _limits.StartDeadline(cancellationToken);
+
         for (var i = 0; i < requestCount; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (deadline.IsCancellationRequested)
+            {
+                LogTimedOut(_logger, _limits.Timeout);
+                failed = true;
+                break;
+            }
 
             var batch = i < documentBatches.Count ? documentBatches[i] : [];
             var request = new ShieldPromptRequest
@@ -154,7 +224,7 @@ public sealed partial class AzurePromptShieldClient : IDisposable
 
             try
             {
-                var result = await ShieldAsync(request, cancellationToken);
+                var result = await ShieldAsync(request, deadline.Token);
 
                 if (result?.UserPromptAnalysis?.AttackDetected == true)
                     userPromptAttackDetected = true;
@@ -185,9 +255,21 @@ public sealed partial class AzurePromptShieldClient : IDisposable
                 // a request torn down by the caller's cancellation can end with another exception
                 throw new OperationCanceledException("The Prompt Shield analysis was canceled.", ex, cancellationToken);
             }
+            catch (Exception ex) when (AzureHttp.IsPermanentFailure(ex)
+                                       && !userPromptAttackDetected && Array.IndexOf(documentAttacksDetected, true) < 0)
+            {
+                // a wrong key or endpoint, or a request the service rejects, is the same on every
+                // call. Reported as an error it would pass every prompt under FailOpen, so it goes to
+                // the caller; an attack already found decides the verdict instead (below)
+                LogAnalysisFailed(_logger, ex);
+                throw;
+            }
             catch (Exception ex)
             {
-                LogAnalysisFailed(_logger, ex);
+                if (deadline.IsCancellationRequested)
+                    LogTimedOut(_logger, _limits.Timeout);
+                else
+                    LogAnalysisFailed(_logger, ex);
 
                 // stop rather than keep calling a failing service once per remaining request
                 failed = true;
@@ -197,7 +279,7 @@ public sealed partial class AzurePromptShieldClient : IDisposable
 
         // an attack found before the failure decides the verdict whatever the rest would have said
         if (failed && !userPromptAttackDetected && Array.IndexOf(documentAttacksDetected, true) < 0)
-            return new PromptShieldResult { IsError = true }; // fail-open
+            return new PromptShieldResult { IsError = true }; // not analyzed; the rule's OnError decides
 
         return new PromptShieldResult
         {
@@ -216,9 +298,9 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     /// <summary>
     /// Packs the documents into request-sized batches of at most five parts and 10K characters,
     /// splitting any document over 10K characters into overlapping parts first. Each part keeps the
-    /// index of the document it came from.
+    /// index of the document it came from. Stops once there are <paramref name="maxBatches"/>.
     /// </summary>
-    private static List<List<DocumentPart>> BatchDocuments(IReadOnlyList<string> documents)
+    private static List<List<DocumentPart>> BatchDocuments(IReadOnlyList<string> documents, int maxBatches)
     {
         var batches = new List<List<DocumentPart>>();
         var batch = new List<DocumentPart>();
@@ -233,6 +315,9 @@ public sealed partial class AzurePromptShieldClient : IDisposable
                 if (batch.Count == MaxDocumentsPerRequest || batchLength + part.Length > MaxDocumentsLength)
                 {
                     batches.Add(batch);
+                    if (batches.Count >= maxBatches)
+                        return batches;
+
                     batch = [];
                     batchLength = 0;
                 }
@@ -271,7 +356,8 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     {
         var url = $"/contentsafety/text:shieldPrompt?api-version={ApiVersion}";
         using var response = await SendWithRetryAsync(url, request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+            throw AzureHttp.Failure("Azure Prompt Shield", response.StatusCode);
 
         return await response.Content.ReadFromJsonAsync<ShieldPromptResponse>(JsonOptions, cancellationToken);
     }
@@ -306,7 +392,7 @@ public sealed partial class AzurePromptShieldClient : IDisposable
             if (attempt == maxRetries - 1)
             {
                 LogRetryExhausted(_logger, maxRetries);
-                return response; // will fail via EnsureSuccessStatusCode -> catch -> fail-open
+                return response; // a failure status: the caller reports the request as failed
             }
 
             var retryAfter = response.Headers.RetryAfter?.Delta ?? DefaultRetryDelay;
@@ -336,8 +422,14 @@ public sealed partial class AzurePromptShieldClient : IDisposable
     [LoggerMessage(Level = LogLevel.Warning, Message = "Azure Prompt Shield rate limited, retry {Attempt}/{MaxRetries} after {RetryAfter}")]
     private static partial void LogRateLimited(ILogger logger, int attempt, int maxRetries, TimeSpan retryAfter);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Azure Prompt Shield rate limit retries exhausted after {MaxRetries} attempts - failing open")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "Azure Prompt Shield rate limit retries exhausted after {MaxRetries} attempts")]
     private static partial void LogRetryExhausted(ILogger logger, int maxRetries);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Azure Prompt Shield analysis did not finish within {Timeout}")]
+    private static partial void LogTimedOut(ILogger logger, TimeSpan timeout);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Azure Prompt Shield input needs more than the {MaxRequests} requests allowed; nothing was sent")]
+    private static partial void LogInputTooLong(ILogger logger, int maxRequests);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Azure Prompt Shield input exceeds the per-request limits, analyzing it in {RequestCount} requests")]
     private static partial void LogSplitAnalysis(ILogger logger, int requestCount);

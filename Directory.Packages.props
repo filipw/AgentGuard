@@ -18,7 +18,7 @@
 
     <!-- Azure AI Content Safety -->
     <PackageVersion Include="Azure.AI.ContentSafety" Version="1.0.0" />
-    <PackageVersion Include="Azure.Identity" Version="1.13.2" />
+    <PackageVersion Include="Azure.Identity" Version="1.21.0" />
 
     <!-- Microsoft Extensions -->
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
@@ -38,11 +38,11 @@
     <PackageVersion Include="Microsoft.ML.Tokenizers.Data.O200kBase" Version="2.0.0" />
     <PackageVersion Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
 
-    <PackageVersion Include="TasmanianDevil" Version="0.3.0" />
-    <PackageVersion Include="TasmanianDevil.Onnx" Version="0.3.0" />
-    <PackageVersion Include="TasmanianDevil.Remote" Version="0.3.0" />
-    <PackageVersion Include="TasmanianDevil.Azure" Version="0.3.0" />
-    <PackageVersion Include="Kyoto" Version="0.1.0" />
+    <PackageVersion Include="TasmanianDevil" Version="0.4.0" />
+    <PackageVersion Include="TasmanianDevil.Onnx" Version="0.4.0" />
+    <PackageVersion Include="TasmanianDevil.Remote" Version="0.4.0" />
+    <PackageVersion Include="TasmanianDevil.Azure" Version="0.4.0" />
+    <PackageVersion Include="Kyoto" Version="0.2.0" />
 
     <!-- Testing -->
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />

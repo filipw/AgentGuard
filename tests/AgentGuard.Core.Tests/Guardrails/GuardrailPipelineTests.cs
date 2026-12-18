@@ -1,5 +1,6 @@
 using AgentGuard.Core.Abstractions;
 using AgentGuard.Core.Guardrails;
+using AgentGuard.Core.Rules.Normalization;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -110,5 +111,54 @@ public class GuardrailPipelineTests
 
         result.IsBlocked.Should().BeFalse();
         result.Warnings.Should().ContainSingle().Which.Reason.Should().Contain("Token limit exceeded");
+    }
+
+    // hands the pipeline a decoded view of the text, the way the normalization rule does
+    private static TestRule Decoder(string view) => new("decoder", GuardrailPhase.Input, 5, context =>
+    {
+        context.Properties[InputNormalizationRule.DecodedViewsKey] = (IReadOnlyList<string>)[view];
+        return ValueTask.FromResult(GuardrailResult.Passed());
+    });
+
+    private static bool IsDecodedView(GuardrailContext context) =>
+        context.Properties.ContainsKey(InputNormalizationRule.DecodedViewKey);
+
+    [Theory]
+    [InlineData(ErrorBehavior.FailOpen)]
+    [InlineData(ErrorBehavior.Warn)]
+    public async Task ShouldReportTheError_WhenARuleCouldNotFinishOnADecodedView(ErrorBehavior behavior)
+    {
+        var judge = new TestRule("judge", GuardrailPhase.Input, 50, context => ValueTask.FromResult(
+            IsDecodedView(context) ? GuardrailResult.Error("judge", behavior, "timed out") : GuardrailResult.Passed()));
+        var pipeline = new GuardrailPipeline(
+            new GuardrailPolicy("t", [Decoder("decoded payload"), judge]), NullLogger<GuardrailPipeline>.Instance);
+
+        var result = await pipeline.RunAsync(Ctx("aGVsbG8="));
+
+        result.IsBlocked.Should().BeFalse();
+        result.AllResults.Should().ContainSingle(r => r.IsError).Which.RuleName.Should().Be("judge");
+        result.Warnings.Should().HaveCount(behavior == ErrorBehavior.Warn ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task ShouldHandLaterRulesTheRedactedViews_WhenARuleRewritesThem()
+    {
+        var seenByLaterRule = new List<string>();
+        var redactor = new TestRule("redactor", GuardrailPhase.Input, 20, context => ValueTask.FromResult(
+            context.Text.Contains("123-45-6789", StringComparison.Ordinal)
+                ? GuardrailResult.Modified(context.Text.Replace("123-45-6789", "<SSN>", StringComparison.Ordinal), "redacted")
+                : GuardrailResult.Passed()));
+        var remote = new TestRule("remote", GuardrailPhase.Input, 50, context =>
+        {
+            seenByLaterRule.Add(context.Text);
+            return ValueTask.FromResult(GuardrailResult.Passed());
+        });
+        var pipeline = new GuardrailPipeline(
+            new GuardrailPolicy("t", [Decoder("my ssn is 123-45-6789"), redactor, remote]), NullLogger<GuardrailPipeline>.Instance);
+
+        var result = await pipeline.RunAsync(Ctx("my 55n is 123-45-6789"));
+
+        result.FinalText.Should().Be("my 55n is <SSN>");
+        seenByLaterRule.Should().Equal("my 55n is <SSN>", "my ssn is <SSN>");
     }
 }

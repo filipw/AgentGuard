@@ -17,13 +17,6 @@ public static class AzurePiiGuardrailBuilderExtensions
 {
     private const string CognitiveServicesScope = "https://cognitiveservices.azure.com/.default";
 
-    // the service rejects a synchronous-call document over 5,120 text elements, so longer text is
-    // analyzed in windows. A UTF-16 code unit count is never below the text element count, so
-    // windows of 5,000 code units always fit, and a 500-unit overlap keeps a name or address that
-    // straddles a window boundary whole in one of them.
-    private const int MaxChunkLength = 5_000;
-    private const int ChunkOverlap = 500;
-
     /// <summary>
     /// Adds PII redaction (order 20) augmented with Azure AI Language's PII entity recognition -
     /// native <c>Person</c> and full street <c>Address</c> categories that the offline regex/GLiNER
@@ -35,17 +28,26 @@ public static class AzurePiiGuardrailBuilderExtensions
     /// to <c>true</c> on <see cref="AzurePiiOptions"/> so Azure does not retain it - see docs/remote-pii.md.
     /// </para>
     /// <para>
-    /// Text over the service's 5,120-character document limit is analyzed in overlapping windows of
-    /// at most 5,000 characters, one call at a time, each subject to <see cref="AzurePiiOptions.Timeout"/>
-    /// and <see cref="AzurePiiOptions.FailOpen"/>; the spans are mapped back onto the full text.
+    /// Text over the service's document limit (<see cref="AzurePiiOptions.MaxDocumentTextElements"/>,
+    /// 5,120) is split by the detector into overlapping chunks, sent
+    /// <see cref="AzurePiiOptions.MaxDocumentsPerRequest"/> to a request, and the spans are mapped back
+    /// onto the full text. <see cref="AzurePiiOptions.Timeout"/> covers the analysis of one text, every
+    /// chunk request and retry included, so raise it for very long texts.
     /// </para>
     /// <para>
-    /// A failed Azure call (unreachable resource, failure status, timeout, a per-document error) is
-    /// never a clean result, and neither is a long text of which only some windows could be analyzed.
-    /// With <see cref="AzurePiiOptions.FailOpen"/> on (the default) the text continues with what was
-    /// found - by the local recognizers and in the windows that were analyzed - redacted, and the
-    /// rule's result has <see cref="GuardrailResult.IsError"/> set, so the pipeline logs and records
-    /// that the detection was incomplete. With it off the rule blocks the text with an error result.
+    /// A failed Azure call is never a clean result, and a long text is analyzed whole or not at all.
+    /// By default (<see cref="AzurePiiOptions.FailOpen"/> off) the rule blocks the text with an error
+    /// result when the resource cannot be reached, answers with a failure status or a per-document
+    /// error, times out or returns something malformed, after the client has retried a transient
+    /// failure <see cref="AzurePiiOptions.MaxRetries"/> times. With <c>FailOpen</c> on, a transient
+    /// failure (429, 5xx, network, timeout) lets the text continue with what the local recognizers
+    /// found redacted, and the rule's result has <see cref="GuardrailResult.IsError"/> set, so the
+    /// pipeline logs and records that the detection was incomplete. A failure that is not transient -
+    /// a 401/403/404, a rejected document, a malformed answer, a warning the detector does not know -
+    /// is thrown to the caller even then.
+    /// </para>
+    /// <para>
+    /// The policy owns the client this overload creates and disposes it with the rule.
     /// </para>
     /// <para>
     /// <see cref="AzurePiiOptions.SupportedEntities"/> takes the engine's entity types
@@ -73,13 +75,15 @@ public static class AzurePiiGuardrailBuilderExtensions
 
         // the options are checked before a client, and the HttpClient it owns, exists to be leaked
         var prepared = Prepare(azureOptions);
-        return AddRule(builder, new AzurePiiClient(prepared), prepared, piiOptions);
+        var client = new AzurePiiClient(prepared);
+        return AddRule(builder, client, prepared, piiOptions, ownsClient: true);
     }
 
     /// <summary>
     /// Adds PII redaction (order 20) augmented with Azure AI Language, using a pre-configured
-    /// <see cref="AzurePiiClient"/> (e.g. one built over a shared <see cref="HttpClient"/>). Text over
-    /// the service's 5,120-character document limit is analyzed in overlapping windows.
+    /// <see cref="AzurePiiClient"/> (e.g. one built over a shared <see cref="HttpClient"/>). The
+    /// <paramref name="client"/> stays the caller's: disposing the policy does not dispose it. The
+    /// client splits long text with the options it was created with.
     /// </summary>
     /// <param name="builder">The policy builder.</param>
     /// <param name="client">The Azure PII client to delegate to.</param>
@@ -98,32 +102,40 @@ public static class AzurePiiGuardrailBuilderExtensions
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(azureOptions);
 
-        return AddRule(builder, client, Prepare(azureOptions), piiOptions);
+        return AddRule(builder, client, Prepare(azureOptions), piiOptions, ownsClient: false);
     }
 
     private static GuardrailPolicyBuilder AddRule(
-        GuardrailPolicyBuilder builder, AzurePiiClient client, AzurePiiOptions azureOptions, PiiOptions? piiOptions)
+        GuardrailPolicyBuilder builder, AzurePiiClient client, AzurePiiOptions azureOptions, PiiOptions? piiOptions, bool ownsClient)
     {
         // resolve the analysis language the same way PiiRule will (piiOptions?.Language ?? "en") and pin
         // the recognizer to it, so the registry never filters the Azure recognizer out on a mismatch.
         var language = piiOptions?.Language ?? "en";
-        var registry = PiiRecognizers.CreateRegistry(language, piiOptions?.Countries);
 
-        // the recognizer wraps the Azure client, which owns an HttpClient. TasmanianDevil 0.2.1
-        // does not make either disposable; 0.3.0 does, so the handover is written to pick up
-        // whichever of them implements IDisposable at runtime.
-        var recognizer = new AzurePiiRecognizer(client, azureOptions, supportedLanguage: language);
+        AzurePiiRecognizer recognizer;
+        RecognizerRegistry registry;
+        try
+        {
+            registry = PiiRecognizers.CreateRegistry(language, piiOptions?.Countries);
 
-        // the recognizer sends the whole text as one document, so text over the service's document
-        // limit is split into windows that fit. The wrapper does not take over the recognizer's
-        // lifetime; the rule still owns the recognizer and the client below.
-        registry.AddRecognizer(new ChunkingEntityRecognizer(recognizer, MaxChunkLength, ChunkOverlap));
-        var owned = Disposables(recognizer, client);
+            // the recognizer does not dispose a client it is given, so the rule is handed the recognizer
+            // and, when this class created it, the client; a client the caller supplied stays theirs
+            recognizer = new AzurePiiRecognizer(client, azureOptions, supportedLanguage: language);
+        }
+        catch
+        {
+            if (ownsClient)
+                client.Dispose();
+            throw;
+        }
+
+        registry.AddRecognizer(recognizer);
+        List<IDisposable> owned = ownsClient ? [recognizer, client] : [recognizer];
 
         // defaultScoreThreshold 0 here; PiiRule applies PiiOptions.ScoreThreshold per evaluation.
         var engine = new AnalyzerEngine(
             registry,
-            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Substring),
+            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Compound),
             defaultScoreThreshold: 0);
 
         // the recognizer reports an Azure failure it swallows (see Prepare) and throws one it does
@@ -133,7 +145,20 @@ public static class AzurePiiGuardrailBuilderExtensions
             OnError = azureOptions.FailOpen ? ErrorBehavior.FailOpen : ErrorBehavior.FailClosed,
         };
 
-        builder.AddRule(new PiiRule(piiOptions, analyzer: engine, ownedResources: owned, ruleOptions: ruleOptions));
+        PiiRule rule;
+        try
+        {
+            rule = new PiiRule(piiOptions, analyzer: engine, ownedResources: owned, ruleOptions: ruleOptions);
+        }
+        catch
+        {
+            // a rule that was refused never takes the resources over
+            foreach (var resource in owned)
+                resource.Dispose();
+            throw;
+        }
+
+        builder.AddRule(rule);
         return builder;
     }
 
@@ -258,21 +283,5 @@ public static class AzurePiiGuardrailBuilderExtensions
             throw new ArgumentOutOfRangeException(
                 nameof(azureOptions), threshold, "ConfidenceThreshold must be between 0.0 and 1.0.");
         }
-    }
-
-    /// <summary>
-    /// Collects whichever of the supplied objects implement <see cref="IDisposable"/>, so the
-    /// handover survives the engine package gaining (or losing) disposability between versions.
-    /// </summary>
-    private static List<IDisposable> Disposables(params object[] candidates)
-    {
-        var owned = new List<IDisposable>(candidates.Length);
-        foreach (var candidate in candidates)
-        {
-            if (candidate is IDisposable disposable && !owned.Contains(disposable))
-                owned.Add(disposable);
-        }
-
-        return owned;
     }
 }

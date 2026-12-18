@@ -116,6 +116,7 @@ internal sealed class ToolRulePipelines
         CancellationToken cancellationToken)
     {
         var changed = false;
+        var incomplete = false;
 
         // pass 1: text rules rewrite the content in place
         if (ResultText is not null)
@@ -123,6 +124,8 @@ internal sealed class ToolRulePipelines
             var textResult = await ResultText.RunAsync(CreateContext(content, messages, agentName, stage), cancellationToken).ConfigureAwait(false);
             if (textResult.IsBlocked)
                 return ToolResultCheck.Blocked(textResult);
+
+            incomplete |= textResult.AllResults.Any(r => r.IsError);
 
             if (textResult.WasModified)
             {
@@ -142,6 +145,8 @@ internal sealed class ToolRulePipelines
             if (result.IsBlocked)
                 return ToolResultCheck.Blocked(result);
 
+            incomplete |= result.AllResults.Any(r => r.IsError);
+
             // the rule hands cleaned content back through the property bag, not as FinalText (its
             // text is not the tool result), so WasModified never signals it
             if (context.Properties.TryGetValue(ToolResultGuardrailRule.SanitizedResultsKey, out var sanitizedObj) &&
@@ -153,7 +158,7 @@ internal sealed class ToolRulePipelines
             }
         }
 
-        return changed ? ToolResultCheck.Rewritten(content) : ToolResultCheck.Unchanged;
+        return new ToolResultCheck(null, changed ? content : null, incomplete);
     }
 
     private static (List<IGuardrailRule> Calls, List<IGuardrailRule> Text, List<IGuardrailRule> Results) Partition(
@@ -166,15 +171,18 @@ internal sealed class ToolRulePipelines
         // results are inspected only when the policy has a tool-result rule; the text rules (PII,
         // secrets, LLM PII) then rewrite each result before that rule sees it
         var inspectResults = policy.Rules.Any(r => r.Unwrap() is ToolResultGuardrailRule);
-        var orders = includeRuleOrders as IReadOnlySet<int> ?? includeRuleOrders.ToHashSet();
-        var included = inspectResults
-            ? policy.Rules
-                .Where(r => r.Phase.HasFlag(GuardrailPhase.Output) && orders.Contains(r.Order))
-                .ToList()
-            : [];
+        if (!inspectResults)
+            return (calls, [], []);
 
-        var text = included.Where(r => r.Unwrap() is not (ToolResultGuardrailRule or ToolCallGuardrailRule)).ToList();
-        var results = included.Where(r => r.Unwrap() is ToolResultGuardrailRule).ToList();
+        // the orders choose which text rules rewrite a result. The tool-result rule itself is not
+        // theirs to switch off: a set that leaves its order out would otherwise stop the inspection
+        // of results while the check still looked wired
+        var orders = includeRuleOrders as IReadOnlySet<int> ?? includeRuleOrders.ToHashSet();
+        var text = policy.Rules
+            .Where(r => r.Phase.HasFlag(GuardrailPhase.Output) && orders.Contains(r.Order))
+            .Where(r => r.Unwrap() is not (ToolResultGuardrailRule or ToolCallGuardrailRule))
+            .ToList();
+        var results = policy.Rules.Where(r => r.Unwrap() is ToolResultGuardrailRule).ToList();
         return (calls, text, results);
     }
 
@@ -192,13 +200,18 @@ internal sealed class ToolRulePipelines
 /// <summary>The outcome of checking one tool result.</summary>
 /// <param name="Blocking">The result that blocked it, when it was blocked.</param>
 /// <param name="Content">The rewritten result, when a rule rewrote it.</param>
-internal readonly record struct ToolResultCheck(GuardrailPipelineResult? Blocking, string? Content)
+/// <param name="IsIncomplete">
+/// A rule could not reach a verdict and let the result through (it failed open), so the outcome is
+/// not one to reuse: the rule may well reach a verdict next time.
+/// </param>
+internal readonly record struct ToolResultCheck(GuardrailPipelineResult? Blocking, string? Content, bool IsIncomplete = false)
 {
     /// <summary>The result passed unchanged.</summary>
     public static ToolResultCheck Unchanged => default;
 
     /// <summary>The result was blocked.</summary>
-    public static ToolResultCheck Blocked(GuardrailPipelineResult result) => new(result, null);
+    public static ToolResultCheck Blocked(GuardrailPipelineResult result) =>
+        new(result, null, result.AllResults.Any(r => r.IsError));
 
     /// <summary>A rule rewrote the result.</summary>
     public static ToolResultCheck Rewritten(string content) => new(null, content);

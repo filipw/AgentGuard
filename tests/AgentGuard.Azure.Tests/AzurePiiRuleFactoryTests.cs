@@ -10,12 +10,13 @@ namespace AgentGuard.Azure.Tests;
 
 public class AzurePiiRuleFactoryTests
 {
-    // nothing listens on the loopback discard port, so the Azure call fails at once and the rule fails
-    // open to the local recognizers, which are what these tests observe
+    // nothing listens on the loopback discard port, so the Azure call fails at once. The tests that
+    // observe the local recognizers ask the rule to fail open, which is not the default
     private const string UnreachableEndpoint = "http://127.0.0.1:9";
 
-    private static RuleConfiguration Configuration(string? replacement = null, List<string>? countries = null) => new()
+    private static RuleConfiguration Configuration(string? replacement = null, List<string>? countries = null, bool? failOpen = true) => new()
     {
+        FailOpen = failOpen,
         Type = "AzurePii",
         Endpoint = UnreachableEndpoint,
         SubscriptionKey = "key",
@@ -128,22 +129,21 @@ public class AzurePiiRuleFactoryTests
     }
 
     [Fact]
-    public async Task ShouldReportAnError_WhenAzureCannotBeReached()
+    public async Task ShouldReportAnError_WhenAzureCannotBeReachedAndFailOpenIsOn()
     {
-        var result = await EvaluateAsync(Configuration(), "email john@example.com today");
+        var result = await EvaluateAsync(Configuration(failOpen: true), "email john@example.com today");
 
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeFalse();
         result.ModifiedText.Should().Be("email <EMAIL_ADDRESS> today");
     }
 
-    [Fact]
-    public async Task ShouldBlockWithAnError_WhenAzureCannotBeReachedAndFailOpenIsOff()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task ShouldBlockWithAnError_WhenAzureCannotBeReachedAndFailOpenIsOffOrNotSet(bool? failOpen)
     {
-        var configuration = Configuration();
-        configuration.FailOpen = false;
-
-        var result = await EvaluateAsync(configuration, "email john@example.com today");
+        var result = await EvaluateAsync(Configuration(failOpen: failOpen), "email john@example.com today");
 
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeTrue();

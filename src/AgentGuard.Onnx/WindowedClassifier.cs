@@ -17,6 +17,7 @@ internal sealed class WindowedClassifier<TScore> : IDisposable
     private readonly Func<string, TScore> _classify;
     private readonly Func<TScore, bool> _isBlocked;
     private readonly Func<TScore, float> _rank;
+    private readonly Func<TScore, bool> _isUsable;
     private readonly TextWindowSplitter _splitter;
     private readonly LongWordBreaker? _wordBreaker;
     private readonly bool _lineBreaksAsSpaces;
@@ -37,7 +38,13 @@ internal sealed class WindowedClassifier<TScore> : IDisposable
     /// <param name="wordBreaker">Breaks words the tokenizer would not encode, when it has a per-word limit.</param>
     /// <param name="lineBreaksAsSpaces">
     /// Whether line breaks and tabs are handed to the tokenizer as spaces, for a tokenizer that would drop
-    /// them and join the words on either side (see <see cref="ClassifierInput.LineBreaksToSpaces"/>).
+    /// them and join the words on either side (see <see cref="ClassifierInput.SeparatorsToSpaces"/>). Other
+    /// control characters are handed over as spaces whatever this is.
+    /// </param>
+    /// <param name="isFinite">
+    /// Whether the parts of a score that <paramref name="rank"/> does not return are finite numbers.
+    /// The rank itself is always checked: a score that is NaN or infinite is a failure of the model,
+    /// handled by <paramref name="onError"/>, and never a clean result.
     /// </param>
     public WindowedClassifier(
         IGuardrailRule rule,
@@ -51,8 +58,10 @@ internal sealed class WindowedClassifier<TScore> : IDisposable
         int maxWindows,
         ErrorBehavior onError,
         LongWordBreaker? wordBreaker = null,
-        bool lineBreaksAsSpaces = false)
+        bool lineBreaksAsSpaces = false,
+        Func<TScore, bool>? isFinite = null)
     {
+        _isUsable = score => float.IsFinite(rank(score)) && (isFinite is null || isFinite(score));
         _lineBreaksAsSpaces = lineBreaksAsSpaces;
         _lifetime = new SessionLifetime(session, rule.GetType());
         _ruleName = rule.Name;
@@ -70,7 +79,8 @@ internal sealed class WindowedClassifier<TScore> : IDisposable
     /// <summary>
     /// Classifies <paramref name="text"/> and settles every outcome except a block: empty and clean
     /// input passes, input needing too many windows is blocked as too long, and a tokenizer or model
-    /// failure becomes an error result shaped by the rule's <see cref="ErrorBehavior"/>.
+    /// failure - a score that is not a finite number included - becomes an error result shaped by the
+    /// rule's <see cref="ErrorBehavior"/>.
     /// </summary>
     /// <param name="text">The input text.</param>
     /// <param name="cancellationToken">Checked between windows when there is more than one.</param>
@@ -90,15 +100,15 @@ internal sealed class WindowedClassifier<TScore> : IDisposable
 
         try
         {
-            var wellFormed = ClassifierInput.ReplaceUnpairedSurrogates(text);
-            if (_lineBreaksAsSpaces)
-                wellFormed = ClassifierInput.LineBreaksToSpaces(wellFormed);
+            // control characters always become spaces, line breaks and tabs for a tokenizer that drops them
+            var wellFormed = ClassifierInput.SeparatorsToSpaces(
+                ClassifierInput.ReplaceUnpairedSurrogates(text), lineBreaks: _lineBreaksAsSpaces);
             var prepared = _wordBreaker?.Break(wellFormed) ?? new PreparedText(wellFormed);
 
             if (!_splitter.TrySplit(prepared.Text, _maxWindows, out var windows))
                 return WindowedClassification.InputTooLong(_classifierName, _optionsTypeName, _maxWindows);
 
-            var verdict = WindowedClassification.Classify(prepared.Text, windows, _classify, _isBlocked, _rank, cancellationToken);
+            var verdict = WindowedClassification.Classify(prepared.Text, windows, _classify, _isBlocked, _rank, cancellationToken, _isUsable);
             if (!verdict.IsBlocked)
                 return GuardrailResult.Passed();
 

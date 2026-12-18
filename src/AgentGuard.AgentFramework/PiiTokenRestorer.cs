@@ -21,8 +21,8 @@ namespace AgentGuard.AgentFramework;
 /// </para>
 /// <para>
 /// The request's tokens and the added ones come with their values. A recorded token is decrypted with the key
-/// the first time it appears, and the value is kept for the rest of the invocation; one the key can't decrypt,
-/// such as a token encrypted before the key changed, stays as it is.
+/// and the entity type it was recorded with the first time it appears, and the value is kept for the rest of the
+/// invocation; one that can't be decrypted, such as a token encrypted before the key changed, stays as it is.
 /// </para>
 /// <para>
 /// Tokens can be added and text restored from several threads at once: tools that run concurrently each add the
@@ -37,11 +37,15 @@ internal sealed class PiiTokenRestorer
     // tokens are looked up by their first four characters; a shorter prefix only decides whether to wait for more
     private const int PrefixLength = 4;
 
-    // every token begins with it: the first six bits of the format version, 0x01
+    // every token begins with it: the first six bits of the format version, 0x01 or 0x02
     private const char FirstCharacter = 'A';
 
     private readonly byte[] _key;
-    private readonly Dictionary<string, string> _originals;
+    private readonly Dictionary<string, string> _originals = new(StringComparer.Ordinal);
+
+    // the entity type each recorded token is sealed to, which decrypting it takes; null for a token
+    // from before tokens were bound to one
+    private readonly Dictionary<string, string?> _recordedEntityTypes = new(StringComparer.Ordinal);
     private readonly Dictionary<ulong, List<string>> _byPrefix = [];
     private readonly HashSet<ulong> _shortPrefixes = [];
 
@@ -51,17 +55,28 @@ internal sealed class PiiTokenRestorer
 
     /// <summary>Initializes a new instance of the <see cref="PiiTokenRestorer"/> class.</summary>
     /// <param name="key">The AES key the tokens were encrypted with.</param>
-    /// <param name="requestTokens">The tokens minted for the current request, and their original values.</param>
+    /// <param name="requestTokens">The tokens minted for the current request, and what they stand for.</param>
     /// <param name="sessionTokens">The tokens recorded for the session in earlier turns.</param>
-    public PiiTokenRestorer(byte[] key, IReadOnlyDictionary<string, string> requestTokens, IEnumerable<string> sessionTokens)
+    public PiiTokenRestorer(
+        byte[] key, IReadOnlyDictionary<string, PiiToken> requestTokens, IEnumerable<RecordedPiiToken> sessionTokens)
     {
         _key = key;
-        _originals = new Dictionary<string, string>(requestTokens, StringComparer.Ordinal);
 
-        foreach (var token in requestTokens.Keys.Concat(sessionTokens))
+        foreach (var (token, minted) in requestTokens)
         {
+            _originals[token] = minted.Original;
             if (IsTokenShaped(token) && Index(token))
                 _tokenCount++;
+        }
+
+        foreach (var recorded in sessionTokens)
+        {
+            // a token of this request that the session also lists keeps the value it came with
+            if (!IsTokenShaped(recorded.Token) || !Index(recorded.Token))
+                continue;
+
+            _recordedEntityTypes[recorded.Token] = recorded.EntityType;
+            _tokenCount++;
         }
     }
 
@@ -72,17 +87,17 @@ internal sealed class PiiTokenRestorer
     /// Adds tokens minted while the invocation runs, such as a tool result's, with their original values. Text
     /// restored from here on has them restored too.
     /// </summary>
-    /// <param name="tokens">The tokens and the values they stand for.</param>
-    public void Add(IReadOnlyDictionary<string, string> tokens)
+    /// <param name="tokens">The tokens and what they stand for.</param>
+    public void Add(IReadOnlyDictionary<string, PiiToken> tokens)
     {
         lock (_gate)
         {
-            foreach (var (token, original) in tokens)
+            foreach (var (token, minted) in tokens)
             {
                 if (!IsTokenShaped(token))
                     continue;
 
-                _originals.TryAdd(token, original);
+                _originals.TryAdd(token, minted.Original);
                 if (Index(token))
                     Volatile.Write(ref _tokenCount, _tokenCount + 1);
             }
@@ -277,7 +292,7 @@ internal sealed class PiiTokenRestorer
         return token is null ? MatchResult.None : MatchResult.Token;
     }
 
-    // the value a token stands for, or null when the key can't decrypt it
+    // the value a token stands for, or null when it can't be decrypted
     private string? Original(string token)
     {
         if (_originals.TryGetValue(token, out var original))
@@ -285,11 +300,12 @@ internal sealed class PiiTokenRestorer
 
         try
         {
-            original = AesCipher.Decrypt(_key, token);
+            original = AesCipher.Decrypt(_key, token, _recordedEntityTypes.GetValueOrDefault(token));
         }
         catch (Exception ex) when (ex is CryptographicException or FormatException)
         {
-            // a recorded token encrypted with another key: it stays as it is from here on
+            // a recorded token encrypted with another key, or recorded with an entity type that is not
+            // the one it was sealed to: it stays as it is from here on
             _byPrefix[Pack(token.AsSpan(0, PrefixLength))].Remove(token);
             return null;
         }
@@ -314,8 +330,10 @@ internal sealed class PiiTokenRestorer
 
     private static bool IsBase64Url(char c) => char.IsAsciiLetterOrDigit(c) || c is '-' or '_';
 
-    // after the first character, the characters that complete a first byte of 0x01, the format version
-    private static bool IsVersionContinuation(char c) => c is (>= 'Q' and <= 'Z') or (>= 'a' and <= 'f');
+    // after the first character, the characters that complete the first byte, the format version: 0x01
+    // (Q to f in the base64url alphabet), a token from before tokens were bound to an entity type, or
+    // 0x02 (g to v), one that is
+    private static bool IsVersionContinuation(char c) => c is (>= 'Q' and <= 'Z') or (>= 'a' and <= 'v');
 
     // up to four base64url characters and their count, packed into one number
     private static ulong Pack(ReadOnlySpan<char> characters)

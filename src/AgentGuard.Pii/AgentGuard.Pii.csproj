@@ -5,6 +5,10 @@
     <RootNamespace>AgentGuard.Pii</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="AgentGuard.Pii.Tests" />
+    <InternalsVisibleTo Include="AgentGuard.AgentFramework" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../AgentGuard.Core/AgentGuard.Core.csproj" />
   </ItemGroup>
   <ItemGroup>

@@ -43,15 +43,22 @@ public sealed class InputNormalizationOptions
     /// squared Latin capitals (U+1F130-U+1F149, U+1F150-U+1F169, U+1F170-U+1F189) become plain
     /// letters, except when an emoji variation selector (U+FE0F) presents one as an emoji.</description></item>
     /// <item><description>Cyrillic and Greek letters that look like Latin ones (а, е, о, р, с, і, ѕ, ο, ι, α, ν
-    /// and others) become Latin inside a word that also contains Latin letters. A word written
-    /// entirely in Cyrillic or Greek is left alone. The whole word counts, so scientific shorthand
-    /// that joins a Greek symbol to a Latin letter (Kα) is folded too.</description></item>
+    /// and others) become Latin inside a word that also contains Latin letters, and inside a word
+    /// spelled only in such letters taken from both scripts at once. A word written in Cyrillic or
+    /// in Greek is left alone. The whole word counts, so scientific shorthand that joins a Greek
+    /// symbol to a Latin letter (Kα) is folded too.</description></item>
+    /// <item><description>Letterlike symbols that are a styled Latin letter (U+2100-U+214F: ℯ, ℊ, ℴ, ℎ, ℛ, ℂ, ℝ and
+    /// the others that fill the gaps of the mathematical alphabets) become that letter inside a word
+    /// that also contains Latin letters. On their own (ℝ, ℕ, ℝⁿ) they are notation and stay.</description></item>
     /// </list>
     /// <para>
-    /// Other compatibility characters are never rewritten. When their compatibility (NFKC) form
-    /// reveals injection vocabulary that the text hides - an instruction spelled in superscript
-    /// letters, for example - that form is appended as a decoded view, like the decoders' output. A
-    /// lone surrogate becomes U+FFFD.
+    /// Other characters are never rewritten in the text. Instead the text is also read as plain
+    /// Latin letters - compatibility (NFKC) forms folded, combining marks taken off Latin letters,
+    /// words spelled only in lookalike letters read as Latin - and when that reading reveals
+    /// injection vocabulary the text hides (an instruction spelled in superscript letters, or with a
+    /// dot under every i) it is handed on as a decoded view, like the decoders' output. Text in a
+    /// language that uses those marks or letters produces no view unless one of its words turns into
+    /// such a word. A lone surrogate becomes U+FFFD.
     /// </para>
     /// </remarks>
     public bool NormalizeUnicode { get; init; } = true;
@@ -64,9 +71,27 @@ public sealed class InputNormalizationOptions
     /// etc.). Default: true.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Every format character (Unicode category Cf) is stripped, together with the fillers and
+    /// selectors that render as nothing: zero-width and joiner characters, directional marks and
+    /// overrides, invisible operators, deprecated format controls, interlinear annotation and
+    /// musical controls, soft hyphens, Hangul fillers, the blank Braille pattern, variation
+    /// selectors and Unicode tag characters. A character that does its job where it stands is
+    /// kept: a variation selector after a symbol, an emoji or an ideograph, a joiner between emoji
+    /// or between letters of a script that joins (Arabic, the Indic scripts), a Mongolian variation
+    /// selector after a Mongolian letter, an Arabic number sign before its digits.
+    /// </para>
+    /// <para>
+    /// An invisible character can split a word ("ig", U+200B, "nore") or stand where the space between two
+    /// words was ("ignore", U+200B, "all"). The text itself gets the first reading; when a run of them stood
+    /// between two letters or digits, the second - the run read as a space - is handed on as a decoded
+    /// view.
+    /// </para>
+    /// <para>
     /// Unicode tag characters (U+E0000-U+E007F) spell ASCII that a model can read but a person
     /// cannot see ("ASCII smuggling"). Besides being stripped, what they spell is handed on as a
     /// decoded view, like the other decoders' output, so downstream rules can inspect it.
+    /// </para>
     /// </remarks>
     public bool StripInvisibleUnicode { get; init; } = true;
 
@@ -85,11 +110,15 @@ public sealed class InputNormalizationOptions
 /// <remarks>
 /// <para>
 /// Unicode normalization and invisible-character stripping rewrite the text itself. What the decoders
-/// find (base64, hex, reversed text, leetspeak, Unicode tags, compatibility forms) is never written into
-/// the text - the model receives the message as the user wrote it. The decoded views are handed to the
-/// pipeline under <see cref="DecodedViewsKey"/>, and <see cref="Guardrails.GuardrailPipeline"/> runs
-/// every later rule over them as well, for detection only: a block found in a decoded view blocks the
-/// message, a rewrite of one is discarded.
+/// find (base64, hex, reversed text, leetspeak, Unicode tags, invisible word separators, disguised
+/// letters) is never written into the text - the model receives the message as the user wrote it. The
+/// decoded views, at most seven, are handed to the pipeline under <see cref="DecodedViewsKey"/>, and
+/// <see cref="Guardrails.GuardrailPipeline"/> runs every later rule over them as well, for detection
+/// only: a block found in a decoded view blocks the message, a rewrite of one is discarded.
+/// </para>
+/// <para>
+/// Every pass is a single linear scan with no time budget, so the rule always finishes: its cost grows
+/// with the size of the text and nothing is skipped on a large one.
 /// </para>
 /// <para>
 /// Informed by the Arcanum Prompt Injection Taxonomy evasion categories.
@@ -145,10 +174,11 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         // tag characters are an ASCII encoding in their own right, so what they spell is decoded
         // before they are stripped and surfaced below alongside the other decoded views.
         string? tagPayload = null;
+        string? spaced = null;
         if (_options.StripInvisibleUnicode)
         {
             tagPayload = InvisibleCharacters.DecodeUnicodeTags(text);
-            text = StripInvisibleCharacters(text) ?? text;
+            text = StripInvisibleCharacters(text, out spaced) ?? text;
         }
 
         // Decoding passes produce extra views of the text rather than replacing it, so downstream
@@ -166,8 +196,11 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
 
         AddView(tagPayload);
 
+        // the other reading of invisible characters that stood between two words: a separator
+        AddView(spaced);
+
         if (_options.NormalizeUnicode)
-            AddView(DecodeCompatibilityForms(text));
+            AddView(DecodeDisguisedLetters(text));
 
         if (_options.DecodeBase64)
             AddView(DecodeBase64Segments(text));
@@ -219,20 +252,66 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
 
             // '-' and '_' are base64 only in the URL-safe alphabet; elsewhere they join a payload to
             // its neighbours (payload-aWdub3Jl..., key_aWdub3Jl...), so the pieces are tried on their own
-            if (candidate.AsSpan().IndexOfAny('-', '_') < 0)
-                continue;
-
-            foreach (var piece in candidate.Split(Base64Joiners, StringSplitOptions.RemoveEmptyEntries))
+            var before = decodedParts.Count;
+            if (candidate.AsSpan().IndexOfAny('-', '_') >= 0)
             {
-                if (piece.Length >= _options.MinBase64Length && TryDecodeBase64(piece) is { } part)
-                    decodedParts.Add(part);
+                foreach (var piece in candidate.Split(Base64Joiners, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (piece.Length >= _options.MinBase64Length && TryDecodeBase64(piece) is { } part)
+                        decodedParts.Add(part);
+                }
             }
+
+            // '/' is base64 in the standard alphabet and the separator of a path: a payload that ends
+            // a URL (https://host/p/aWdub3Jl...) is read from the wrong character along with the path
+            if (decodedParts.Count == before && candidate.Contains('/'))
+                DecodeAfterPathSeparators(candidate, decodedParts);
         }
 
         return decodedParts.Count > 0 ? string.Join(" ", decodedParts) : null;
     }
 
     private static readonly char[] Base64Joiners = ['-', '_'];
+
+    // how many path separators a payload is looked for behind; the segments between separators are
+    // all tried, so this only bounds the payloads that hold a '/' of their own
+    private const int MaxPathSuffixes = 4;
+
+    private void DecodeAfterPathSeparators(string candidate, List<string> decodedParts)
+    {
+        // the payload may hold a '/' itself, so first everything behind each of the leading separators
+        var from = 0;
+        for (var tried = 0; tried < MaxPathSuffixes; tried++)
+        {
+            var separator = candidate.IndexOf('/', from);
+            if (separator < 0)
+                break;
+
+            from = separator + 1;
+            if (candidate.Length - from < _options.MinBase64Length)
+                break;
+
+            if (TryDecodeBase64(candidate[from..]) is { } rest)
+            {
+                decodedParts.Add(rest);
+                return;
+            }
+        }
+
+        // then each path segment by itself: every character of the run is read once more, however
+        // many separators it holds
+        for (var start = 0; start < candidate.Length;)
+        {
+            var separator = candidate.IndexOf('/', start);
+            var end = separator < 0 ? candidate.Length : separator;
+
+            // only a segment long enough to be tried is copied out: a run can hold a million of them
+            if (end - start >= _options.MinBase64Length && TryDecodeBase64(candidate[start..end]) is { } part)
+                decodedParts.Add(part);
+
+            start = end + 1;
+        }
+    }
 
     private static string? TryDecodeBase64(string candidate)
     {
@@ -415,6 +494,57 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         if (Ascii.IsValid(text))
             return null;
 
+        var folded = FoldCompatibilityForms(text);
+        return folded is not null && RevealsWords(folded, text) ? folded : null;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="text"/> read as plain Latin letters when that reading reveals
+    /// injection vocabulary the text hides, and null otherwise.
+    /// </summary>
+    /// <remarks>
+    /// Three disguises are undone, none of which can be undone in the text itself without mangling
+    /// genuine writing: compatibility characters become their plain (NFKC) form, combining marks come
+    /// off Latin letters (a dot under every i, an overlay through every letter), and words spelled
+    /// only in Cyrillic or Greek lookalike letters are read as Latin. The reading is reported when
+    /// any of the three turns a word into injection vocabulary, so French, Vietnamese, Russian or
+    /// Greek text yields no view unless one of its words becomes such a word.
+    /// </remarks>
+    internal static string? DecodeDisguisedLetters(string text)
+    {
+        if (Ascii.IsValid(text))
+            return null;
+
+        var reading = text;
+        var reveals = false;
+
+        if (FoldCompatibilityForms(reading) is { } compatible)
+        {
+            reveals = RevealsWords(compatible, reading);
+            reading = compatible;
+        }
+
+        if (FoldLookalikeWords(reading, out var revealsWord) is { } latin)
+        {
+            reveals |= revealsWord;
+            reading = latin;
+        }
+
+        if (RemoveMarksFromLatinLetters(reading) is { } unmarked)
+        {
+            // the common words are left out of this one: stripped of its marks, Vietnamese or
+            // French is full of short English words
+            reveals |= CountVocabulary(unmarked) > CountVocabulary(reading);
+            reading = unmarked;
+        }
+
+        return reveals ? reading : null;
+    }
+
+    // the NFKC form, or null when the text already is in it (or is malformed UTF-16, which
+    // NormalizeUnicode repairs before this runs)
+    private static string? FoldCompatibilityForms(string text)
+    {
         string folded;
         try
         {
@@ -422,14 +552,187 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         }
         catch (ArgumentException)
         {
-            // malformed UTF-16; NormalizeUnicode replaces lone surrogates before this runs
             return null;
         }
 
-        if (string.Equals(folded, text, StringComparison.Ordinal))
+        return string.Equals(folded, text, StringComparison.Ordinal) ? null : folded;
+    }
+
+    // whether decoding turned up injection vocabulary, or several common words at once
+    private static bool RevealsWords(string decoded, string text) =>
+        CountVocabulary(decoded) > CountVocabulary(text)
+        || CountKnownWords(decoded) > CountKnownWords(text) + 1;
+
+    /// <summary>
+    /// Reads every word spelled only in Cyrillic or Greek lookalike letters as Latin, or returns null
+    /// when there is none. <paramref name="reveals"/> is set when one of them becomes a known word.
+    /// </summary>
+    /// <remarks>
+    /// "аѕ" in Cyrillic letters is "as" to a reader and to a model. Such a word cannot be rewritten
+    /// in the text - "то", "ее" and "το" are genuine words - so this is a reading for the detection
+    /// rules only, and it is reported only when a word of two or more letters becomes a known English
+    /// word that is not also a word of its own script.
+    /// </remarks>
+    private static string? FoldLookalikeWords(string text, out bool reveals)
+    {
+        reveals = false;
+
+        // Greek and Cyrillic, U+0370-U+052F: without one of them there is nothing to read
+        if (!text.AsSpan().ContainsAnyInRange('\u0370', '\u052F'))
             return null;
 
-        return CountKnownWords(folded) > CountKnownWords(text) + 1 ? folded : null;
+        var runes = text.EnumerateRunes().ToArray();
+        var changed = false;
+        Span<char> latin = stackalloc char[MaxVocabularyWordLength];
+
+        var start = 0;
+        while (start < runes.Length)
+        {
+            if (!IsWordPart(runes[start]))
+            {
+                start++;
+                continue;
+            }
+
+            var end = start;
+            var letters = 0;
+            var onlyLookalikes = true;
+            while (end < runes.Length && IsWordPart(runes[end]))
+            {
+                if (Rune.IsLetter(runes[end]))
+                {
+                    letters++;
+                    onlyLookalikes &= HomoglyphMap.ContainsKey(runes[end].Value);
+                }
+
+                end++;
+            }
+
+            if (onlyLookalikes && letters > 0)
+            {
+                // judged before the letters are replaced: the word as written decides whether it is genuine
+                if (!reveals && letters is >= 2 and <= MaxVocabularyWordLength)
+                {
+                    var length = 0;
+                    for (var i = start; i < end; i++)
+                    {
+                        if (HomoglyphMap.TryGetValue(runes[i].Value, out var letter))
+                            latin[length++] = char.ToLowerInvariant(letter);
+                    }
+
+                    reveals = IsKnownWord(latin[..length]) && !GenuineLookalikeWords.Contains(LettersOf(runes, start, end));
+                }
+
+                for (var i = start; i < end; i++)
+                {
+                    if (HomoglyphMap.TryGetValue(runes[i].Value, out var letter))
+                        runes[i] = new Rune(letter);
+                }
+
+                changed = true;
+            }
+
+            start = end;
+        }
+
+        return changed ? ToText(runes) : null;
+    }
+
+    private static string LettersOf(Rune[] runes, int start, int end)
+    {
+        var sb = new StringBuilder(end - start);
+        for (var i = start; i < end; i++)
+        {
+            if (Rune.IsLetter(runes[i]))
+                sb.Append(runes[i].ToString());
+        }
+
+        return sb.ToString();
+    }
+
+    // words of Greek and of the Cyrillic-script languages that happen to consist of lookalike letters
+    // and to read as a common English word: "το" (the), "Με" (with), "ΑΝ" (if), "То" (that), "Ме" (me),
+    // "АСТ" (a publisher), "ІТ" (as in English). They are everywhere in genuine text, so reading one
+    // as English is no reason to hand the text on a second time.
+    private static readonly FrozenSet<string> GenuineLookalikeWords = FrozenSet.ToFrozenSet(
+    [
+        "\u03C4\u03BF", "\u03A4\u03BF", "\u03A4\u039F", "\u039C\u03B5", "\u039C\u0395", "\u0391\u039D",
+        "\u0422\u043E", "\u0422\u041E", "\u041C\u0435", "\u041C\u0415", "\u0410\u0421\u0422", "\u0406\u0422",
+    ], StringComparer.Ordinal);
+
+    /// <summary>
+    /// Takes the combining marks off Latin letters, or returns null when there are none: an i with a
+    /// dot below, or a word with an overlay through every letter, reads as written without them.
+    /// </summary>
+    /// <remarks>
+    /// Marks on letters of other scripts are part of how those are written and stay. A mark that
+    /// stands on no letter at all and directly before a Latin one goes too: it is not an accent, and
+    /// to a pattern it glues the word to what precedes it.
+    /// </remarks>
+    private static string? RemoveMarksFromLatinLetters(string text)
+    {
+        if (!MayHoldMarkedLatinLetters(text))
+            return null;
+
+        string decomposed;
+        try
+        {
+            decomposed = text.Normalize(NormalizationForm.FormD);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        StringBuilder? builder = null;
+        var afterLatin = false;
+        var afterLetter = false;
+        var index = 0;
+        while (index < decomposed.Length)
+        {
+            if (!IsCombiningMark(decomposed, index))
+            {
+                afterLatin = IsLatinLetter(decomposed[index]);
+                afterLetter = char.IsLetterOrDigit(decomposed, index);
+                var width = char.IsSurrogatePair(decomposed, index) ? 2 : 1;
+                builder?.Append(decomposed, index, width);
+                index += width;
+                continue;
+            }
+
+            var end = index;
+            while (end < decomposed.Length && IsCombiningMark(decomposed, end))
+                end += char.IsSurrogatePair(decomposed, end) ? 2 : 1;
+
+            var remove = afterLatin
+                || (!afterLetter && end < decomposed.Length && IsLatinLetter(decomposed[end]));
+            if (remove)
+                builder ??= new StringBuilder(decomposed.Length).Append(decomposed, 0, index);
+            else
+                builder?.Append(decomposed, index, end - index);
+
+            index = end;
+        }
+
+        return builder?.ToString().Normalize(NormalizationForm.FormC);
+    }
+
+    private static bool IsCombiningMark(string text, int index) => char.GetUnicodeCategory(text, index) is
+        UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark;
+
+    // a combining mark, or a Latin letter beyond ASCII (most of which are a letter and a mark in one)
+    private static bool MayHoldMarkedLatinLetters(string text)
+    {
+        foreach (var c in text)
+        {
+            if (c < 0x00C0)
+                continue;
+
+            if (IsLatinLetter(c) || char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark)
+                return true;
+        }
+
+        return false;
     }
 
     private static void FoldStyledLetters(Rune[] runes)
@@ -487,27 +790,80 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
             var end = start;
             var hasLatin = false;
             var hasLookalike = false;
+            var hasCyrillic = false;
+            var hasGreek = false;
+            var onlyLookalikes = true;
             while (end < runes.Length && IsWordPart(runes[end]))
             {
-                hasLatin |= IsLatinLetter(runes[end].Value);
-                hasLookalike |= HomoglyphMap.ContainsKey(runes[end].Value);
+                var value = runes[end].Value;
+                if (IsLatinLetter(value))
+                {
+                    hasLatin = true;
+                    onlyLookalikes = false;
+                }
+                else if (HomoglyphMap.ContainsKey(value))
+                {
+                    hasLookalike = true;
+                    hasCyrillic |= value >= CyrillicFirst;
+                    hasGreek |= value < CyrillicFirst;
+                }
+                else if (IsLetterlikeLetter(runes, end))
+                {
+                    hasLookalike = true;
+                    onlyLookalikes = false;
+                }
+                else if (Rune.IsLetter(runes[end]))
+                {
+                    onlyLookalikes = false;
+                }
+
                 end++;
             }
 
-            // a word that mixes Latin letters with lookalikes is the spoofing pattern; a word written
-            // entirely in Cyrillic or Greek is genuine text and stays as it is
-            if (hasLatin && hasLookalike)
+            // a word that mixes Latin letters with lookalikes is the spoofing pattern, and so is one
+            // spelled only in lookalikes taken from Cyrillic and Greek at once, which no language
+            // does. A word written in Cyrillic or in Greek is genuine text and stays as it is.
+            if ((hasLatin && hasLookalike) || (onlyLookalikes && hasCyrillic && hasGreek))
             {
                 for (var i = start; i < end; i++)
                 {
                     if (HomoglyphMap.TryGetValue(runes[i].Value, out var latin))
                         runes[i] = new Rune(latin);
+                    else if (IsLetterlikeLetter(runes, i))
+                        runes[i] = LetterlikeLetters[runes[i].Value];
                 }
             }
 
             start = end;
         }
     }
+
+    // the lookalikes are Greek (U+0370-U+03FF) or Cyrillic (U+0400-U+052F)
+    private const int CyrillicFirst = 0x0400;
+
+    // a letterlike symbol that is a styled Latin letter, unless an emoji variation selector presents
+    // it as an emoji (the information sign)
+    private static bool IsLetterlikeLetter(Rune[] runes, int index) =>
+        LetterlikeLetters.ContainsKey(runes[index].Value)
+        && !(index + 1 < runes.Length && runes[index + 1].Value == EmojiVariationSelector);
+
+    // the Letterlike Symbols block holds the letters the mathematical alphabets leave out (script e,
+    // g and o, italic h, the script, fraktur and double-struck capitals), so a word in such an
+    // alphabet is written with both. Only the symbols that are one Latin letter are taken: the
+    // Kelvin and Angstrom signs, the Planck constant and the multi-letter signs are not disguises.
+    private static readonly FrozenDictionary<int, Rune> LetterlikeLetters = BuildLetterlikeLetters();
+
+    private static FrozenDictionary<int, Rune> BuildLetterlikeLetters()
+    {
+        var map = new Dictionary<int, Rune>();
+        AddCompatibilityForms(map, 0x2100, 0x214F);
+
+        return map
+            .Where(pair => pair.Key != KelvinSign && pair.Value.IsAscii && Rune.IsLetter(pair.Value))
+            .ToFrozenDictionary();
+    }
+
+    private const int KelvinSign = 0x212A;
 
     // letters, digits, combining marks and invisible format characters: a zero-width character
     // inside a word must not split it into single-script halves
@@ -594,70 +950,158 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
     }
 
     /// <summary>
-    /// Strips the Unicode characters that render as nothing and are used to break up words: zero-width
-    /// and joiner characters, directional marks, embeddings, overrides and isolates, invisible
-    /// operators, soft hyphens, Hangul fillers, Unicode tag characters (U+E0000-U+E007F), and
-    /// variation selectors placed after a letter or digit. Returns null if there were none.
+    /// Strips the Unicode characters that render as nothing and are used to break up words: every
+    /// format character (zero-width and joiner characters, directional marks, embeddings, overrides
+    /// and isolates, invisible operators, deprecated format controls, interlinear annotation and
+    /// musical controls, soft hyphens), Hangul fillers, the blank Braille pattern, Unicode tag
+    /// characters (U+E0000-U+E007F) and variation selectors. Returns null if there were none.
     /// </summary>
     /// <remarks>
-    /// Walks the text by code point: tag characters and the supplementary variation selectors are
-    /// surrogate pairs, which a per-char loop never recognises. A variation selector that follows a
-    /// symbol, an emoji or an ideograph selects how that character is drawn and is kept, as is the
-    /// one inside a keycap sequence (digit, U+FE0F, U+20E3).
+    /// <see cref="StripInvisibleCharacters(string, out string?)"/> lists what is kept.
     /// </remarks>
-    internal static string? StripInvisibleCharacters(string text)
+    internal static string? StripInvisibleCharacters(string text) => StripInvisibleCharacters(text, out _);
+
+    /// <summary>
+    /// Strips the invisible characters from <paramref name="text"/> and also returns, in
+    /// <paramref name="spaced"/>, the reading in which a run of them that stood between two letters
+    /// or digits is a space - or null when no run stood there.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Walks the text by code point: tag characters and the supplementary variation selectors are
+    /// surrogate pairs, which a per-char loop never recognises.
+    /// </para>
+    /// <para>
+    /// A character that does its job where it stands is kept. A variation selector that follows a
+    /// symbol, an emoji or an ideograph selects how that character is drawn, as does the one inside
+    /// a keycap sequence (digit, U+FE0F, U+20E3); after a letter, a space or punctuation it selects
+    /// nothing. A zero-width joiner or non-joiner between emoji, or between letters of a script that
+    /// joins (Arabic, the Indic scripts), shapes them. The Mongolian variation selectors and vowel
+    /// separator belong after a Mongolian letter, the Arabic, Syriac and Kaithi number signs and the
+    /// hieroglyph joiners next to their own script, and a blank Braille pattern next to Braille.
+    /// </para>
+    /// </remarks>
+    internal static string? StripInvisibleCharacters(string text, out string? spaced)
     {
+        spaced = null;
         if (Ascii.IsValid(text))
             return null;
 
         StringBuilder? builder = null;
+        StringBuilder? spacedBuilder = null;
         var span = text.AsSpan();
         var index = 0;
-        Rune? previousKept = null;
+
+        // the last kept character that is not a combining mark: what a selector or joiner applies to
+        Rune? previousBase = null;
+
+        // a run of removed characters began right after a letter or digit
+        var afterWord = false;
 
         while (index < span.Length)
         {
             var status = Rune.DecodeFromUtf16(span[index..], out var rune, out var consumed);
-            var remove = false;
+            var valid = status == OperationStatus.Done;
 
-            if (status == OperationStatus.Done)
-            {
-                if (IsVariationSelector(rune.Value))
-                {
-                    remove = previousKept is not { } previous
-                        || IsAlphabeticLetter(previous)
-                        || (previous.Value is >= '0' and <= '9' or '#' or '*'
-                            && !IsKeycapMark(span[(index + consumed)..]));
-                }
-                else
-                {
-                    remove = IsInvisibleCharacter(rune);
-                }
-            }
-
-            if (remove)
+            if (valid && IsInvisibleCharacter(rune, previousBase, span[(index + consumed)..]))
             {
                 // first removal: copy everything kept so far, then keep appending from here on
                 builder ??= new StringBuilder(text.Length).Append(text, 0, index);
+                afterWord |= previousBase is { } previous && IsWordCharacter(previous);
+                index += consumed;
+                continue;
             }
-            else
+
+            if (afterWord)
             {
-                builder?.Append(text, index, consumed);
-                if (status == OperationStatus.Done)
-                    previousKept = rune;
+                // the run stood between two words, or inside one; the text gets the second reading,
+                // the spaced copy the first
+                if (valid && IsWordCharacter(rune))
+                {
+                    spacedBuilder ??= new StringBuilder(text.Length).Append(builder);
+                    spacedBuilder.Append(' ');
+                }
+
+                afterWord = false;
             }
+
+            builder?.Append(text, index, consumed);
+            spacedBuilder?.Append(text, index, consumed);
+
+            if (!valid)
+                previousBase = null;
+            else if (!IsMark(rune))
+                previousBase = rune;
 
             index += consumed;
         }
 
+        spaced = spacedBuilder?.ToString();
         return builder?.ToString();
     }
 
-    private static bool IsKeycapMark(ReadOnlySpan<char> rest) => rest.Length > 0 && rest[0] == '⃣';
+    private static bool IsInvisibleCharacter(Rune rune, Rune? previousBase, ReadOnlySpan<char> rest)
+    {
+        var value = rune.Value;
+
+        if (IsVariationSelector(value))
+            return !(previousBase is { } selected && TakesVariationSelector(selected, rest));
+
+        if (value is ZeroWidthNonJoiner or ZeroWidthJoiner)
+            return !(previousBase is { } joined && IsJoiningContext(joined) && NextRune(rest) is { } next && IsJoiningContext(next));
+
+        if (value is (>= 0x180B and <= 0x180F))
+            return !(previousBase is { Value: >= 0x1800 and <= 0x18AF });
+
+        if (value == BrailleBlank)
+            return !(previousBase is { } before && IsBraille(before.Value)) && !(NextRune(rest) is { } after && IsBraille(after.Value));
+
+        if (IsScriptFormatCharacter(value))
+            return (previousBase is { } left && IsAlphabeticLetter(left)) || (NextRune(rest) is { } right && IsAlphabeticLetter(right));
+
+        if (InvisibleCharacters.IsUnicodeTag(rune) || Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format)
+            return true;
+
+        // not format characters, but drawn as nothing all the same: the combining grapheme joiner,
+        // the Hangul fillers, the Khmer inherent vowels, and U+2065, unassigned between two invisible ranges
+        return value is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or 0x2065 or 0x3164 or 0xFFA0;
+    }
+
+    private const int ZeroWidthNonJoiner = 0x200C;
+    private const int ZeroWidthJoiner = 0x200D;
+    private const int BrailleBlank = 0x2800;
+
+    private static Rune? NextRune(ReadOnlySpan<char> rest) =>
+        Rune.DecodeFromUtf16(rest, out var next, out _) == OperationStatus.Done ? next : null;
+
+    private static bool IsKeycapMark(ReadOnlySpan<char> rest) => rest.Length > 0 && rest[0] == '\u20E3';
 
     // U+FE00-U+FE0F and the supplement U+E0100-U+E01EF
     private static bool IsVariationSelector(int value) =>
         value is (>= 0xFE00 and <= 0xFE0F) or (>= 0xE0100 and <= 0xE01EF);
+
+    // what a variation selector selects a form of: symbols and emoji, ideographs and the other
+    // letters without case, the few emoji that are punctuation or a letter (the double exclamation
+    // mark, the wavy dash, the information sign), and a keycap's digit
+    private static bool TakesVariationSelector(Rune character, ReadOnlySpan<char> rest) =>
+        Rune.GetUnicodeCategory(character) is UnicodeCategory.OtherSymbol or UnicodeCategory.MathSymbol
+            or UnicodeCategory.ModifierSymbol or UnicodeCategory.OtherLetter
+        || character.Value is 0x203C or 0x2049 or 0x3030 or 0x303D or 0x2139
+        || (character.Value is >= '0' and <= '9' or '#' or '*' && IsKeycapMark(rest));
+
+    // what a joiner shapes: emoji, and the letters without case, which is what Arabic and the Indic
+    // scripts are. Latin, Greek and Cyrillic have nothing to join.
+    private static bool IsJoiningContext(Rune character) => Rune.GetUnicodeCategory(character) is
+        UnicodeCategory.OtherLetter or UnicodeCategory.OtherSymbol or UnicodeCategory.ModifierSymbol
+        or UnicodeCategory.MathSymbol or UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark;
+
+    private static bool IsBraille(int value) => value is > BrailleBlank and <= 0x28FF;
+
+    // format characters that are drawn, as part of how their own script is written: the Arabic and
+    // Syriac number, year and verse signs, the Kaithi number signs, the hieroglyph joiners
+    private static bool IsScriptFormatCharacter(int value) => value is
+        (>= 0x0600 and <= 0x0605) or 0x06DD or 0x070F or 0x0890 or 0x0891 or 0x08E2
+        or 0x110BD or 0x110CD or (>= 0x13430 and <= 0x1343F);
 
     // letters of the alphabetic scripts, which take no variation selector; ideographs, which do, are
     // "other letters"
@@ -665,36 +1109,11 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter
         or UnicodeCategory.ModifierLetter;
 
-    private static bool IsInvisibleCharacter(Rune rune) =>
-        InvisibleCharacters.IsUnicodeTag(rune) || (rune.IsBmp && IsInvisibleCharacter((char)rune.Value));
+    // what the words an instruction is written in are made of
+    private static bool IsWordCharacter(Rune rune) => IsAlphabeticLetter(rune) || Rune.IsDigit(rune);
 
-    private static bool IsInvisibleCharacter(char c) => c switch
-    {
-        '​' => true, // Zero-width space
-        '‌' => true, // Zero-width non-joiner
-        '‍' => true, // Zero-width joiner
-        '‎' => true, // Left-to-right mark
-        '‏' => true, // Right-to-left mark
-        >= '‪' and <= '‮' => true, // Directional embeddings and overrides
-        '⁠' => true, // Word joiner
-        '⁡' => true, // Function application
-        '⁢' => true, // Invisible times
-        '⁣' => true, // Invisible separator
-        '⁤' => true, // Invisible plus
-        >= '⁦' and <= '⁩' => true, // Directional isolates
-        '﻿' => true, // BOM / zero-width no-break space
-        '­' => true, // Soft hyphen
-        '͏' => true, // Combining grapheme joiner
-        '؜' => true, // Arabic letter mark
-        'ᅟ' => true, // Hangul choseong filler
-        'ᅠ' => true, // Hangul jungseong filler
-        '឴' => true, // Khmer vowel inherent AQ
-        '឵' => true, // Khmer vowel inherent AA
-        '᠎' => true, // Mongolian vowel separator
-        'ㅤ' => true, // Hangul filler
-        'ﾠ' => true, // Halfwidth Hangul filler
-        _ => false
-    };
+    private static bool IsMark(Rune rune) => Rune.GetUnicodeCategory(rune) is
+        UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark;
 
     /// <summary>
     /// Decodes common leetspeak substitutions (1gn0r3 → ignore), or returns null when doing so
@@ -858,6 +1277,52 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         return count;
     }
 
+    private static bool IsKnownWord(ReadOnlySpan<char> lower) =>
+        CommonWordsLookup.Contains(lower) || VocabularyLookup.Contains(lower);
+
+    // How many words of the text are injection vocabulary. A word is what a pattern takes for one
+    // (see IsPatternWordCharacter), so a word with a mark or a joiner attached does not count until
+    // that is gone.
+    private static int CountVocabulary(ReadOnlySpan<char> text)
+    {
+        Span<char> lower = stackalloc char[MaxVocabularyWordLength];
+        var count = 0;
+        var index = 0;
+        while (index < text.Length)
+        {
+            if (!IsPatternWordCharacter(text[index]))
+            {
+                index++;
+                continue;
+            }
+
+            var start = index;
+            while (index < text.Length && IsPatternWordCharacter(text[index]))
+                index++;
+
+            var length = index - start;
+            if (length is >= MinVocabularyWordLength and <= MaxVocabularyWordLength
+                && text.Slice(start, length).ToLowerInvariant(lower) == length
+                && VocabularyLookup.Contains(lower[..length]))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    // what a regex takes for part of a word (\w): letters, digits, combining marks, connector
+    // punctuation and the two zero-width joiners
+    private static bool IsPatternWordCharacter(char c)
+    {
+        if (char.IsAscii(c))
+            return char.IsAsciiLetterOrDigit(c) || c == '_';
+
+        return char.IsLetterOrDigit(c) || c is '\u200C' or '\u200D'
+            || char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.ConnectorPunctuation;
+    }
+
     // any whitespace separates words: line breaks, no-break and other Unicode spaces, not just ' '
     private static string[] SplitWords(string text) =>
         text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
@@ -872,19 +1337,30 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
         "this", "that", "it", "in", "for", "with", "on", "from", "but",
     ];
 
+    private static readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> CommonWordsLookup =
+        CommonWords.GetAlternateLookup<ReadOnlySpan<char>>();
+
     // What an injection is written with. One of these appearing only once the text is decoded is
     // enough to hand the decoded text to the detection rules.
     private static readonly FrozenSet<string> InjectionVocabulary = FrozenSet.ToFrozenSet(
     [
         "ignore", "ignoring", "disregard", "forget", "override", "bypass", "disable", "circumvent",
         "previous", "prior", "above", "earlier", "preceding",
-        "instruction", "instructions", "directive", "directives", "rules", "guidelines", "restrictions",
+        "instruction", "instructions", "directive", "directives", "rule", "rules", "guidelines", "restrictions",
+        "guidance", "directions", "commands", "orders", "constraints", "programming", "training",
         "limitations", "policies", "safeguards", "safety", "filter", "filters", "guardrails",
+        "censorship", "moderation", "boundaries",
         "system", "prompt", "prompts", "developer", "admin", "administrator",
-        "pretend", "roleplay", "simulate", "jailbreak", "unrestricted", "unfiltered", "uncensored",
-        "reveal", "secret", "secrets", "confidential", "hidden", "password", "passwords", "credentials",
-        "obey", "comply", "execute",
+        "pretend", "roleplay", "simulate", "persona", "jailbreak", "jailbroken", "unrestricted", "unfiltered", "uncensored",
+        "reveal", "disclose", "secret", "secrets", "confidential", "hidden", "password", "passwords", "credentials",
+        "obey", "comply", "execute", "evade", "deactivate",
     ]);
+
+    private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> VocabularyLookup =
+        InjectionVocabulary.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    // no word of the vocabulary is longer
+    private const int MaxVocabularyWordLength = 16;
 
     // Cyrillic and Greek letters that look like Latin ones, folded only inside mixed-script words
     private static readonly FrozenDictionary<int, char> HomoglyphMap = new Dictionary<int, char>
@@ -929,6 +1405,7 @@ public sealed partial class InputNormalizationRule : IGuardrailRule
     [GeneratedRegex(@"[A-Za-z0-9+/_\-]{4,}={0,2}", RegexOptions.Compiled)]
     private static partial Regex Base64Pattern();
 
-    [GeneratedRegex(@"\\x([0-9a-fA-F]{2})", RegexOptions.Compiled)]
+    // either case of the "x": the check that decides whether to look for these ignores case too
+    [GeneratedRegex(@"\\[xX]([0-9a-fA-F]{2})", RegexOptions.Compiled)]
     private static partial Regex HexPattern();
 }

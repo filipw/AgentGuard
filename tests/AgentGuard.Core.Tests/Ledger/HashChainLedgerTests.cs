@@ -259,11 +259,13 @@ public class HashChainLedgerTests
         var path = Path.Combine(Path.GetTempPath(), $"agentguard-ledger-{Guid.NewGuid():N}.jsonl");
         try
         {
-            var ledger = new HashChainLedger(path);
-            ledger.Append(Decision("passed", "a"));
-            ledger.Append(Decision("passed", "b"));
+            using (var ledger = new HashChainLedger(path))
+            {
+                ledger.Append(Decision("passed", "a"));
+                ledger.Append(Decision("passed", "b"));
+            }
 
-            var resumed = HashChainLedger.Load(path, resumeWriting: true);
+            using var resumed = HashChainLedger.Load(path, resumeWriting: true);
             resumed.Append(Decision("blocked", "c"));
 
             resumed.Count.Should().Be(3);
@@ -280,6 +282,112 @@ public class HashChainLedgerTests
         {
             if (File.Exists(path)) File.Delete(path);
         }
+    }
+
+    [Fact]
+    public void ShouldRefuseASecondWriter_OnTheSameFile()
+    {
+        var path = TempLedgerPath();
+        try
+        {
+            using var first = new HashChainLedger(path);
+            first.Append(Decision("passed", "a"));
+
+            var second = () => new HashChainLedger(path);
+            var resumed = () => HashChainLedger.Load(path, resumeWriting: true);
+
+            second.Should().Throw<IOException>().WithMessage("*one writer*");
+            resumed.Should().Throw<IOException>().WithMessage("*one writer*");
+
+            // reading it while it is written stays possible, and the first writer is unharmed
+            HashChainLedger.Load(path).Count.Should().Be(1);
+            first.Append(Decision("passed", "b"));
+            File.ReadAllLines(path).Should().HaveCount(2);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ShouldStopWriting_RatherThanCutTheFileBack_WhenItChangedOutsideTheLedger()
+    {
+        var path = TempLedgerPath();
+        try
+        {
+            using var ledger = new HashChainLedger(path);
+            ledger.Append(Decision("passed", "a"));
+
+            // someone else appends to the file behind the ledger's back
+            using (var other = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                other.Write("{\"foreign\":true}\n"u8);
+
+            var append = () => ledger.Append(Decision("passed", "b"));
+
+            append.Should().Throw<IOException>().WithMessage("*outside this ledger*");
+            File.ReadAllLines(path).Should().HaveCount(2).And.Contain("{\"foreign\":true}");
+            ledger.Count.Should().Be(2);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ShouldNotVerify_WhenAResumedFileHasLostItsOldestEntries()
+    {
+        var path = TempLedgerPath();
+        try
+        {
+            using (var ledger = new HashChainLedger(path))
+            {
+                ledger.Append(Decision("blocked", "a"));
+                ledger.Append(Decision("passed", "b"));
+                ledger.Append(Decision("passed", "c"));
+            }
+
+            // whoever can write the file removes the entry they would rather not have on record
+            File.WriteAllLines(path, File.ReadAllLines(path).Skip(1));
+
+            using var resumed = HashChainLedger.Load(path, resumeWriting: true);
+
+            resumed.Verify(out var brokenAt).Should().BeFalse();
+            brokenAt.Should().Be(1);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ShouldNotVerify_WhenAnEntryIsMissingFromTheMiddle()
+    {
+        var ledger = new HashChainLedger();
+        ledger.Append(Decision("passed", "a"));
+        ledger.Append(Decision("blocked", "b"));
+        ledger.Append(Decision("passed", "c"));
+        var entries = ledger.Entries;
+
+        // the window after the gap is intact in itself, but it is not the entry that follows
+        HashChainLedger.Verify([entries[0], entries[2]], out var brokenAt).Should().BeFalse();
+        brokenAt.Should().Be(2);
+    }
+
+    [Fact]
+    public void ShouldKeyTheTextHashes_WhenTheLedgerHasAKey()
+    {
+        var key = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+        var ledger = new HashChainLedger(key);
+
+        ledger.Append(Decision("passed", "555-0100"));
+
+        var recorded = ledger.Entries[0].Decision;
+        recorded.InputHash.Should().NotBe(HashChainLedger.HashText("555-0100"));
+        recorded.InputHash.Should().Be(HashChainLedger.HashText("555-0100", key));
+        ledger.Verify().Should().BeTrue();
     }
 
     private static string TempLedgerPath() =>

@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using AgentGuard.Core.Abstractions;
+using AgentGuard.Core.Rules.Secrets;
 using AgentGuard.Core.Rules.ToolResult;
 
 namespace AgentGuard.Core.Rules.Retrieval;
@@ -36,6 +37,15 @@ public sealed class ChunkEvaluationResult
     /// <summary>The modified content if the chunk was sanitized (null if unchanged).</summary>
     public string? SanitizedContent { get; init; }
 
+    /// <summary>The modified <see cref="RetrievedChunk.Source"/> if it was sanitized (null if unchanged).</summary>
+    public string? SanitizedSource { get; init; }
+
+    /// <summary>
+    /// A copy of <see cref="RetrievedChunk.Metadata"/> with the sanitized string values in place, if
+    /// any was sanitized (null if unchanged).
+    /// </summary>
+    public IDictionary<string, object>? SanitizedMetadata { get; init; }
+
     /// <summary>Reason for filtering or modification.</summary>
     public string? Reason { get; init; }
 
@@ -68,8 +78,9 @@ public enum RetrievalFilterAction
 
     /// <summary>
     /// Sanitize the chunk but keep it: secrets and PII are replaced where they stand, and an
-    /// injected instruction is removed together with the rest of its paragraph, since a match only
-    /// marks where an instruction starts.
+    /// injected instruction is removed together with the paragraph it lies in, since a match only
+    /// marks a point inside an instruction. A source or metadata value that carries one is replaced
+    /// whole.
     /// </summary>
     Sanitize
 }
@@ -83,8 +94,12 @@ public sealed class RetrievalGuardrailOptions
     /// <remarks>
     /// Retrieved content is checked the way tool results are: with the patterns of
     /// <see cref="ToolResultGuardrailRule"/> for <see cref="InjectionRiskLevel"/>, on the text as
-    /// stored and with its invisible characters removed, and inside encoded runs. Invisible
-    /// characters are also removed from the chunks handed on.
+    /// stored, on the text decoded - escapes, percent-encoding and HTML character references
+    /// undone, invisible characters removed, fullwidth and styled letters folded to plain ones, as
+    /// the input normalization rule does for what a user types - on that text without its markup,
+    /// and inside encoded runs. A chunk's <see cref="RetrievedChunk.Source"/> and the string values
+    /// of its <see cref="RetrievedChunk.Metadata"/> are checked the same way: a title is text an
+    /// outsider wrote too. Invisible characters are also removed from the chunks handed on.
     /// </remarks>
     public bool DetectPromptInjection { get; init; } = true;
 
@@ -100,6 +115,13 @@ public sealed class RetrievalGuardrailOptions
     public bool DetectPII { get; init; }
 
     /// <summary>Check for secrets in retrieved chunks. Default: true.</summary>
+    /// <remarks>
+    /// Uses <see cref="SecretsDetectionRule"/> with its default categories (API keys and tokens,
+    /// AWS, Azure and GitHub credentials, connection strings and URIs with a password, private
+    /// keys, JWTs), on the content, the source and the string values of the metadata. When
+    /// sanitizing, a secret that is a value - a quoted field, the password of a connection string -
+    /// has only the value replaced.
+    /// </remarks>
     public bool DetectSecrets { get; init; } = true;
 
     /// <summary>Minimum relevance score threshold. Chunks below this are filtered. Default: null (no filtering).</summary>
@@ -110,8 +132,9 @@ public sealed class RetrievalGuardrailOptions
 
     /// <summary>Action to take when a chunk violates a filter. Default: Remove.</summary>
     /// <remarks>
-    /// A chunk that could not be scanned within the pattern time budget is removed under either
-    /// action: what was not checked cannot be sanitized.
+    /// A chunk that could not be scanned to the end - a pattern ran out of its time budget, or the
+    /// chunk holds more encoded content than is decoded - is removed under either action: what was
+    /// not checked cannot be sanitized.
     /// </remarks>
     public RetrievalFilterAction Action { get; init; } = RetrievalFilterAction.Remove;
 
@@ -139,6 +162,7 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
 {
     private readonly RetrievalGuardrailOptions _options;
     private readonly ToolResultGuardrailRule _injection;
+    private readonly SecretsDetectionRule? _secrets;
 
     /// <summary>Property-bag key the caller places the retrieved chunks under.</summary>
     public const string RetrievalChunksKey = "RetrievalChunks";
@@ -177,8 +201,19 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
             SanitizationReplacement = _options.SanitizationReplacement
         });
 
+        // one definition of what a secret is: the rule that guards prompts and responses. Its error
+        // behavior is to block, so a scan it could not finish is told apart from a clean one
+        if (_options.DetectSecrets)
+        {
+            _secrets = new SecretsDetectionRule(new SecretsDetectionOptions
+            {
+                Action = _options.Action == RetrievalFilterAction.Sanitize ? SecretAction.Redact : SecretAction.Block,
+                Replacement = _options.SanitizationReplacement,
+                OnError = ErrorBehavior.FailClosed
+            });
+        }
+
         // compiled patterns generate IL on first use; pay it here, not on the first request
-        RegexPatterns.Warm(SecretPatterns);
         RegexPatterns.Warm(PiiPatterns);
     }
 
@@ -287,14 +322,18 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
             if (evaluation.IsFiltered)
                 continue;
 
-            approved.Add(evaluation.SanitizedContent is null
+            var unchanged = evaluation.SanitizedContent is null
+                && evaluation.SanitizedSource is null
+                && evaluation.SanitizedMetadata is null;
+
+            approved.Add(unchanged
                 ? chunk
                 : new RetrievedChunk
                 {
-                    Content = evaluation.SanitizedContent,
-                    Source = chunk.Source,
+                    Content = evaluation.SanitizedContent ?? chunk.Content,
+                    Source = evaluation.SanitizedSource ?? chunk.Source,
                     Score = chunk.Score,
-                    Metadata = chunk.Metadata
+                    Metadata = evaluation.SanitizedMetadata ?? chunk.Metadata
                 });
         }
 
@@ -306,8 +345,9 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
     }
 
     /// <summary>
-    /// Runs every enabled filter over one chunk. All of them run, not just the first to fire, so a
-    /// chunk carrying more than one kind of problem has each of them removed when sanitizing.
+    /// Runs every enabled filter over one chunk - its content, its source and the string values of
+    /// its metadata. All of them run, not just the first to fire, so a chunk carrying more than one
+    /// kind of problem has each of them removed when sanitizing.
     /// </summary>
     private ChunkEvaluationResult EvaluateChunk(RetrievedChunk chunk)
     {
@@ -316,35 +356,7 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
         var incomplete = false;
 
         // the text the later filters see and, when the chunk is kept, the text handed on
-        var content = chunk.Content;
-
-        if (_options.DetectPromptInjection && !string.IsNullOrWhiteSpace(content))
-        {
-            var inspection = _injection.Inspect(ChunkSourceName, content, _options.InjectionRiskLevel);
-            incomplete |= inspection.TimedOut > 0;
-
-            if (inspection.Violations.Count > 0)
-            {
-                triggered.Add(($"Retrieved chunk contains prompt injection pattern: {inspection.Violations[0].Description}", InjectionFilter));
-            }
-
-            // sanitized, or only cleared of the invisible characters used to break up keywords
-            content = inspection.Cleaned ?? content;
-        }
-
-        if (_options.DetectSecrets && Find(SecretPatterns, content, ref incomplete))
-        {
-            triggered.Add(("Retrieved chunk contains secret/credential", SecretsFilter));
-            if (sanitize)
-                content = Replace(SecretPatterns, content);
-        }
-
-        if (_options.DetectPII && Find(PiiPatterns, content, ref incomplete))
-        {
-            triggered.Add(("Retrieved chunk contains PII", PiiFilter));
-            if (sanitize)
-                content = Replace(PiiPatterns, content);
-        }
+        var content = Check(chunk.Content, "", triggered, ref incomplete);
 
         foreach (var (name, predicate) in _options.CustomFilters)
         {
@@ -358,6 +370,26 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
             }
         }
 
+        // the source and the metadata travel with the chunk into the prompt, so they are text from
+        // the same untrusted document
+        var source = chunk.Source;
+        if (!string.IsNullOrWhiteSpace(source))
+            source = Check(source, " source", triggered, ref incomplete);
+
+        Dictionary<string, object>? metadata = null;
+        if (chunk.Metadata is not null)
+        {
+            foreach (var (key, value) in chunk.Metadata)
+            {
+                if (value is not string text || string.IsNullOrWhiteSpace(text))
+                    continue;
+
+                var cleaned = Check(text, $" metadata '{key}'", triggered, ref incomplete);
+                if (!string.Equals(cleaned, text, StringComparison.Ordinal))
+                    (metadata ??= new Dictionary<string, object>(chunk.Metadata))[key] = cleaned;
+            }
+        }
+
         // what was not scanned to the end can be neither passed nor sanitized
         if (incomplete)
         {
@@ -365,19 +397,25 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
             {
                 Chunk = chunk,
                 IsFiltered = true,
-                Reason = $"Retrieved chunk could not be scanned within the {RegexTimeout.TotalMilliseconds:F0} ms pattern time budget",
+                Reason = "Retrieved chunk could not be scanned to the end: a pattern ran out of its "
+                    + $"{RegexTimeout.TotalMilliseconds:F0} ms time budget, or the chunk holds more encoded content than is decoded",
                 TriggeredFilter = IncompleteFilter
             };
         }
 
-        var changed = !string.Equals(content, chunk.Content, StringComparison.Ordinal);
+        var sanitizedContent = string.Equals(content, chunk.Content, StringComparison.Ordinal) ? null : content;
+        var sanitizedSource = string.Equals(source, chunk.Source, StringComparison.Ordinal) ? null : source;
+        var changed = sanitizedContent is not null || sanitizedSource is not null || metadata is not null;
+
         if (triggered.Count == 0)
         {
             return changed
                 ? new ChunkEvaluationResult
                 {
                     Chunk = chunk,
-                    SanitizedContent = content,
+                    SanitizedContent = sanitizedContent,
+                    SanitizedSource = sanitizedSource,
+                    SanitizedMetadata = metadata,
                     Reason = "Invisible characters removed from retrieved chunk"
                 }
                 : new ChunkEvaluationResult { Chunk = chunk };
@@ -388,9 +426,82 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
             Chunk = chunk,
             IsFiltered = !sanitize,
             SanitizedContent = sanitize ? content : null,
+            SanitizedSource = sanitize ? sanitizedSource : null,
+            SanitizedMetadata = sanitize ? metadata : null,
             Reason = string.Join("; ", triggered.Select(t => t.Reason)),
-            TriggeredFilter = string.Join(", ", triggered.Select(t => t.Filter))
+            TriggeredFilter = string.Join(", ", triggered.Select(t => t.Filter).Distinct())
         };
+    }
+
+    /// <summary>
+    /// Runs the injection, secret and PII filters that are enabled over one text of a chunk and
+    /// returns the text to hand on: sanitized when that is the action, and without its invisible
+    /// characters either way.
+    /// </summary>
+    /// <param name="text">The chunk's content, its source or one metadata value.</param>
+    /// <param name="part">Which of them, for the reason: empty for the content, else " source" and the like.</param>
+    /// <param name="triggered">Receives the filters that fired.</param>
+    /// <param name="incomplete">Set when a scan could not finish.</param>
+    private string Check(string text, string part, List<(string Reason, string Filter)> triggered, ref bool incomplete)
+    {
+        var sanitize = _options.Action == RetrievalFilterAction.Sanitize;
+
+        if (_options.DetectPromptInjection && !string.IsNullOrWhiteSpace(text))
+        {
+            var inspection = _injection.Inspect(ChunkSourceName, text, _options.InjectionRiskLevel);
+            incomplete |= inspection.TimedOut > 0;
+
+            if (inspection.Violations.Count > 0)
+            {
+                triggered.Add(($"Retrieved chunk{part} contains prompt injection pattern: {inspection.Violations[0].Description}", InjectionFilter));
+            }
+
+            // sanitized, or only cleared of the invisible characters used to break up keywords
+            text = inspection.Cleaned ?? text;
+        }
+
+        if (_secrets is not null && FindSecrets(text, ref incomplete, out var redacted))
+        {
+            triggered.Add(($"Retrieved chunk{part} contains secret/credential", SecretsFilter));
+            if (sanitize)
+                text = redacted ?? _options.SanitizationReplacement;
+        }
+
+        if (_options.DetectPII && Find(PiiPatterns, text, ref incomplete))
+        {
+            triggered.Add(($"Retrieved chunk{part} contains PII", PiiFilter));
+            if (sanitize)
+                text = Replace(PiiPatterns, text);
+        }
+
+        return text;
+    }
+
+    /// <summary>
+    /// Whether <see cref="SecretsDetectionRule"/> finds a secret in <paramref name="text"/>, with
+    /// the redacted text when the action is to sanitize.
+    /// </summary>
+    private bool FindSecrets(string text, ref bool incomplete, out string? redacted)
+    {
+        redacted = null;
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        // the rule only matches patterns, so its evaluation has completed by the time it returns
+        var pending = _secrets!.EvaluateAsync(new GuardrailContext { Text = text, Phase = GuardrailPhase.Input });
+        var result = pending.IsCompleted ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
+
+        // an error blocks here (see the constructor); a redaction that could not finish is flagged too
+        if (result.IsError)
+            incomplete = true;
+
+        if (result.IsModified)
+        {
+            redacted = result.ModifiedText;
+            return true;
+        }
+
+        return result.IsBlocked && !result.IsError;
     }
 
     private static bool Find(Regex[] patterns, string text, ref bool incomplete)
@@ -430,20 +541,6 @@ public sealed class RetrievalGuardrailRule : IGuardrailRule
 
         return result;
     }
-
-    private static readonly Regex[] SecretPatterns =
-    [
-        // only a character an access key id could continue from rules a match out: "KEY=AKIA..." is
-        // the usual way one is written down
-        new(@"(?<![A-Za-z0-9/+])AKIA[0-9A-Z]{16}(?![A-Za-z0-9/+=])", PatternOptions, RegexTimeout),
-        new(@"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{36,255}(?![A-Za-z0-9_])", PatternOptions, RegexTimeout),
-        // the whole PEM block, so sanitizing removes the key body and not just its header line
-        new(RegexPatterns.PemPrivateKeyBlock, PatternOptions, RegexTimeout),
-        new(@"(?i)(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token)\s*[:=]\s*[""']?([A-Za-z0-9_\-./+=]{20,})[""']?", PatternOptions, RegexTimeout),
-        // a token only starts where no base64url character precedes it, so a long run of them is scanned
-        // once rather than once per "eyJ" inside it
-        new(@"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", PatternOptions, RegexTimeout),
-    ];
 
     private static readonly Regex[] PiiPatterns =
     [

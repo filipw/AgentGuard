@@ -84,6 +84,8 @@ public class AzurePiiGuardrailBuilderExtensionsTests
             SupportedEntities = [PiiEntities.Person],
             Endpoint = "https://my-resource.cognitiveservices.azure.com",
             SubscriptionKey = "key",
+            FailOpen = true,
+            MaxRetries = 0,
         };
 
         var policy = new GuardrailPolicyBuilder()
@@ -201,7 +203,7 @@ public class AzurePiiGuardrailBuilderExtensionsTests
         return builder.ToString(0, length);
     }
 
-    private static IGuardrailRule AzurePiiRule(FakeLanguageHandler handler)
+    private static IGuardrailRule AzurePiiRule(FakeAzureLanguage handler)
     {
         var azureOptions = new AzurePiiOptions
         {
@@ -219,9 +221,9 @@ public class AzurePiiGuardrailBuilderExtensionsTests
     [Fact]
     public async Task EvaluateAsync_ShouldRedactName_WhenTextIsOverTheServiceDocumentLimit()
     {
-        // text over 5,120 text elements is analyzed in windows
+        // text over 5,120 text elements is sent as several documents
         const string sentence = "Please contact John Smith at the front desk.";
-        var handler = new FakeLanguageHandler();
+        var handler = new FakeAzureLanguage();
         var rule = AzurePiiRule(handler);
 
         var result = await rule.EvaluateAsync(Context(sentence + new string('.', 5_200)));
@@ -229,7 +231,7 @@ public class AzurePiiGuardrailBuilderExtensionsTests
         result.IsModified.Should().BeTrue();
         result.ModifiedText.Should().StartWith("Please contact <PERSON> at the front desk.");
         result.ModifiedText.Should().NotContain("John Smith");
-        handler.Documents.Should().HaveCountGreaterThan(1).And.OnlyContain(d => d.Length <= 5_000);
+        handler.Documents.Should().HaveCountGreaterThan(1).And.OnlyContain(d => d.Length <= 5_120);
         handler.RejectedDocuments.Should().Be(0);
     }
 
@@ -237,7 +239,7 @@ public class AzurePiiGuardrailBuilderExtensionsTests
     public async Task EvaluateAsync_ShouldMapSpansBackOntoTheFullText_WhenTheNameIsInALaterWindow()
     {
         var padding = Words(12_000);
-        var handler = new FakeLanguageHandler();
+        var handler = new FakeAzureLanguage();
         var rule = AzurePiiRule(handler);
 
         var result = await rule.EvaluateAsync(Context(padding + " John Smith called back."));
@@ -249,15 +251,14 @@ public class AzurePiiGuardrailBuilderExtensionsTests
     [Fact]
     public async Task EvaluateAsync_ShouldReportTheNameOnce_WhenItLiesWhereTwoWindowsOverlap()
     {
-        var text = Words(4_700) + " John Smith " + Words(6_000);
-        var nameStart = text.IndexOf("John Smith", StringComparison.Ordinal);
-        var windows = TextChunker.Split(text, 5_000, 500);
-        windows.Count(w => w.Start <= nameStart && nameStart + 10 <= w.Start + w.Length)
-            .Should().Be(2, "the test needs the name to sit where two windows overlap");
-        var handler = new FakeLanguageHandler();
+        var text = Words(4_800) + " John Smith " + Words(6_000);
+        var handler = new FakeAzureLanguage();
         var rule = AzurePiiRule(handler);
 
         var result = await rule.EvaluateAsync(Context(text));
+
+        handler.Documents.Count(document => document.Contains("John Smith", StringComparison.Ordinal))
+            .Should().Be(2, "the test needs the name to sit where two documents overlap");
 
         result.ModifiedText.Should().Be(text.Replace("John Smith", "<PERSON>", StringComparison.Ordinal));
         result.Metadata!["entityCount"].Should().Be(1);
@@ -267,7 +268,7 @@ public class AzurePiiGuardrailBuilderExtensionsTests
     public async Task EvaluateAsync_ShouldSendTheTextUnchangedInOneDocument_WhenItFits()
     {
         const string text = "email John Smith today";
-        var handler = new FakeLanguageHandler();
+        var handler = new FakeAzureLanguage();
         var rule = AzurePiiRule(handler);
 
         await rule.EvaluateAsync(Context(text));
@@ -278,8 +279,8 @@ public class AzurePiiGuardrailBuilderExtensionsTests
     [Fact]
     public async Task EvaluateAsync_ShouldReleaseTheAzureClient_WhenThePolicyIsDisposed()
     {
-        // the chunking wrapper must not break the ownership handover: disposing the policy still
-        // disposes the recognizer and the client (and the HttpClient the client created)
+        // disposing the policy disposes the recognizer and the client this overload created (and the
+        // HttpClient that client created)
         var policy = new GuardrailPolicyBuilder()
             .RedactPiiWithAzure(new AzurePiiOptions
             {
@@ -297,76 +298,23 @@ public class AzurePiiGuardrailBuilderExtensionsTests
         await act.Should().ThrowAsync<ObjectDisposedException>();
     }
 
-    /// <summary>
-    /// Emulates Azure AI Language's synchronous <c>PiiEntityRecognition</c> call, including its
-    /// documented document limit: a document over 5,120 text elements comes back as a per-document
-    /// error on an HTTP 200, as the service does. Detects every "John Smith" as a Person.
-    /// </summary>
-    private sealed class FakeLanguageHandler : HttpMessageHandler
+    [Fact]
+    public async Task ShouldNotDisposeTheCallersClient_WhenThePolicyIsDisposed()
     {
-        public List<string> Documents { get; } = [];
-
-        public int RejectedDocuments { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        var azureOptions = new AzurePiiOptions
         {
-            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!;
-            var text = body["analysisInput"]!["documents"]![0]!["text"]!.GetValue<string>();
-            Documents.Add(text);
+            SupportedEntities = [PiiEntities.Person],
+            Endpoint = "https://my-resource.cognitiveservices.azure.com",
+            SubscriptionKey = "key",
+        };
+        using var client = new AzurePiiClient(new HttpClient(new FakeAzureLanguage()), azureOptions);
+        var policy = new GuardrailPolicyBuilder().RedactPiiWithAzure(client, azureOptions).Build();
 
-            JsonObject results;
-            if (new StringInfo(text).LengthInTextElements > 5_120)
-            {
-                RejectedDocuments++;
-                results = new JsonObject
-                {
-                    ["documents"] = new JsonArray(),
-                    ["errors"] = new JsonArray(new JsonObject
-                    {
-                        ["id"] = "1",
-                        ["error"] = new JsonObject
-                        {
-                            ["code"] = "InvalidArgument",
-                            ["message"] = "Invalid document in request.",
-                            ["innererror"] = new JsonObject
-                            {
-                                ["code"] = "InvalidDocument",
-                                ["message"] = "A document within the request was too large to be processed. Limit document size to: 5120 text elements."
-                            }
-                        }
-                    }),
-                    ["modelVersion"] = "2025-01-15"
-                };
-            }
-            else
-            {
-                var entities = new JsonArray();
-                for (var at = text.IndexOf("John Smith", StringComparison.Ordinal); at >= 0; at = text.IndexOf("John Smith", at + 1, StringComparison.Ordinal))
-                {
-                    entities.Add(new JsonObject
-                    {
-                        ["text"] = "John Smith",
-                        ["category"] = "Person",
-                        ["offset"] = at,
-                        ["length"] = 10,
-                        ["confidenceScore"] = 0.95
-                    });
-                }
+        (policy as IDisposable)!.Dispose();
 
-                results = new JsonObject
-                {
-                    ["documents"] = new JsonArray(new JsonObject { ["id"] = "1", ["entities"] = entities, ["warnings"] = new JsonArray() }),
-                    ["errors"] = new JsonArray(),
-                    ["modelVersion"] = "2025-01-15"
-                };
-            }
-
-            var response = new JsonObject { ["kind"] = "PiiEntityRecognitionResults", ["results"] = results };
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(response.ToJsonString(), Encoding.UTF8, "application/json"),
-            };
-        }
+        // a client the caller created is the caller's to dispose, and still answers
+        var detection = await client.DetectAsync("John Smith called", "en");
+        detection.Entities.Should().ContainSingle();
     }
 
     private sealed class CapturingHandler(string responseJson) : HttpMessageHandler

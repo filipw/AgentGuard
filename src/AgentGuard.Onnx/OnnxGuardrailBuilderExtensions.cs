@@ -213,10 +213,22 @@ public static class OnnxGuardrailBuilderExtensions
         // defaultScoreThreshold 0 here; PiiRule applies PiiOptions.ScoreThreshold per evaluation.
         var engine = new AnalyzerEngine(
             registry,
-            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Substring),
+            new LemmaContextAwareEnhancer(contextMatchingMode: piiOptions?.ContextMatchingMode ?? ContextMatchingMode.Compound),
             defaultScoreThreshold: 0);
 
-        builder.AddRule(new PiiRule(piiOptions, analyzer: engine, ownedResources: [recognizer], ruleOptions: ruleOptions));
+        PiiRule rule;
+        try
+        {
+            rule = new PiiRule(piiOptions, analyzer: engine, ownedResources: [recognizer], ruleOptions: ruleOptions);
+        }
+        catch
+        {
+            // a rule that was refused never takes the session over
+            recognizer.Dispose();
+            throw;
+        }
+
+        builder.AddRule(rule);
         return builder;
     }
 

@@ -660,7 +660,23 @@ public class PromptInjectionRuleTests
         var result = await rule.EvaluateAsync(Ctx(Pathological));
 
         result.IsError.Should().BeTrue();
-        result.IsBlocked.Should().BeFalse("the default OnError is FailOpen");
+        result.IsBlocked.Should().BeTrue("the default OnError is FailClosed");
+    }
+
+    [Fact]
+    public async Task ShouldPass_WhenAPatternTimesOut_AndFailOpen()
+    {
+        var rule = new PromptInjectionRule(new()
+        {
+            Sensitivity = Sensitivity.High,
+            MatchTimeout = TimeSpan.FromTicks(1),
+            OnError = ErrorBehavior.FailOpen
+        });
+
+        var result = await rule.EvaluateAsync(Ctx(Pathological));
+
+        result.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeFalse();
     }
 
     [Fact]
@@ -784,7 +800,7 @@ public class PromptInjectionRuleLargeInputTests
         stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
     }
 
-    // a pattern that times out makes the rule report an error (FailOpen by default), so a padded
+    // a pattern that times out makes the rule report an error (and block, by default), so a padded
     // benign input coming back without IsError proves every built-in pattern finished inside the
     // 250 ms budget - linear patterns do so with two orders of magnitude to spare.
     [Theory]
@@ -853,7 +869,8 @@ public class PromptInjectionRuleLargeInputTests
         var failOpen = new PromptInjectionRule(new()
         {
             MatchTimeout = TimeSpan.FromMilliseconds(100),
-            CustomPatterns = [StallingPattern]
+            CustomPatterns = [StallingPattern],
+            OnError = ErrorBehavior.FailOpen
         });
         var failClosed = new PromptInjectionRule(new()
         {
@@ -861,9 +878,15 @@ public class PromptInjectionRuleLargeInputTests
             CustomPatterns = [StallingPattern],
             OnError = ErrorBehavior.FailClosed
         });
+        var byDefault = new PromptInjectionRule(new()
+        {
+            MatchTimeout = TimeSpan.FromMilliseconds(100),
+            CustomPatterns = [StallingPattern]
+        });
 
         var open = await failOpen.EvaluateAsync(Ctx(StallingInput));
         var closed = await failClosed.EvaluateAsync(Ctx(StallingInput));
+        (await byDefault.EvaluateAsync(Ctx(StallingInput))).IsBlocked.Should().BeTrue("an unfinished scan blocks unless OnError says otherwise");
 
         open.IsError.Should().BeTrue();
         open.IsBlocked.Should().BeFalse();

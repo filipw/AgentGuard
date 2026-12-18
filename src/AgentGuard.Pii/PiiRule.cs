@@ -23,8 +23,7 @@ public sealed class PiiRule : IGuardrailRule, IDisposable
     private static readonly AsyncLocal<RecognizerFailures?> CurrentFailures = new();
 
     private readonly PiiOptions _options;
-    private readonly IReadOnlyList<string>? _entities;
-    private readonly AnalyzerEngine _analyzer;
+    private readonly PiiEngine _engine;
     private readonly AnonymizerEngine _anonymizer;
     private readonly IReadOnlyList<IDisposable> _ownedResources;
     private readonly PiiRuleOptions _ruleOptions;
@@ -45,9 +44,13 @@ public sealed class PiiRule : IGuardrailRule, IDisposable
     /// <paramref name="options"/> on purpose - see <see cref="PiiRuleOptions"/>.
     /// </param>
     /// <exception cref="ArgumentException">
+    /// The options cannot work, so the rule is refused when it is built rather than on the first text:
     /// <c>PiiOptions.Entities</c> names an entity type none of the analyzer's recognizers detect for the
-    /// analysis language - a misspelling, or a country entity whose country pack is not enabled. The
-    /// message lists the entity types that are detected. Names are matched ignoring case.
+    /// analysis language (a misspelling, or a country entity whose country pack is not enabled; the
+    /// message lists the entity types that are detected, and names are matched ignoring case), an
+    /// unknown country code, a language no recognizer serves, a score threshold outside 0 to 1, an
+    /// empty allow-list entry, or an operator that is unknown or has missing, unknown or invalid
+    /// parameters.
     /// </exception>
     public PiiRule(
         PiiOptions? options = null,
@@ -58,18 +61,27 @@ public sealed class PiiRule : IGuardrailRule, IDisposable
     {
         _ownedResources = ownedResources ?? [];
         _ruleOptions = ruleOptions ?? new PiiRuleOptions();
-        _options = options ?? new PiiOptions();
-        _analyzer = analyzer ?? new AnalyzerEngine(
-            PiiRecognizers.CreateRegistry(_options.Language, _options.Countries),
-            new LemmaContextAwareEnhancer(contextMatchingMode: _options.ContextMatchingMode));
+        options ??= new PiiOptions();
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Language, nameof(options));
+
+        analyzer ??= new AnalyzerEngine(
+            PiiRecognizers.CreateRegistry(options.Language, options.Countries),
+            new LemmaContextAwareEnhancer(contextMatchingMode: options.ContextMatchingMode));
         _anonymizer = anonymizer ?? new AnonymizerEngine();
 
-        // the engine quietly finds nothing for an entity type no recognizer detects, so a misspelled
-        // name would switch that detection off; an empty list keeps the engine's own meaning
-        _entities = _options.Entities is { Count: > 0 } entities
-            ? PiiEntityNames.Resolve(
-                entities, _analyzer.Registry.GetSupportedEntities(_options.Language), parameterName: nameof(options))
-            : _options.Entities;
+        // entity names are accepted in any letter case and put in the engine's spelling; a name
+        // nothing detects is refused with the list of the ones that are. An empty list keeps the
+        // engine's own meaning (every entity)
+        _options = options.Entities is { Count: > 0 } entities
+            ? PiiOptionsCopy.WithEntities(
+                options,
+                PiiEntityNames.Resolve(entities, analyzer.Registry.GetSupportedEntities(options.Language), parameterName: nameof(options)))
+            : options;
+
+        // the engine checks everything a request will use (language, entities, threshold, allow list,
+        // operators) when it is created, so a rule that could only ever fail is never added to a
+        // policy. It is given the analyzer, so it owns no recognizer and needs no disposal.
+        _engine = new PiiEngine(_options, analyzer, _anonymizer);
     }
 
     /// <inheritdoc />
@@ -121,14 +133,7 @@ public sealed class PiiRule : IGuardrailRule, IDisposable
         {
             // AnalyzeAsync resolves synchronously when the registry has no async recognizer (the default,
             // fully-offline configuration), so this is a zero-cost await in that case.
-            results = await _analyzer.AnalyzeAsync(
-                text,
-                language: _options.Language,
-                entities: _entities,
-                scoreThreshold: _options.ScoreThreshold,
-                allowList: _options.AllowList,
-                allowListMatch: _options.AllowListMatch,
-                ct: cancellationToken).ConfigureAwait(false);
+            results = await _engine.AnalyzeAsync(text, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
         {
@@ -170,13 +175,11 @@ public sealed class PiiRule : IGuardrailRule, IDisposable
             text,
             results,
             operators: _options.BuildOperators(),
-            conflictResolution: _options.ConflictResolution,
             mergeEntitiesWithSpaces: _options.MergeEntitiesWithSpaces);
 
         var detectedTypes = results.Select(r => r.EntityType).Distinct().OrderBy(t => t, StringComparer.Ordinal).ToList();
 
-        // detection alone is not a modification: a keep operator, or a conflict resolution that
-        // drops every span, leaves the text untouched. Reporting Modified there disagreed with the
+        // detection alone is not a modification: a keep operator leaves the text untouched. Reporting Modified there disagreed with the
         // pipeline's own comparison and emitted a "modified" outcome for identical text.
         if (string.Equals(anonymized.Text, text, StringComparison.Ordinal))
         {

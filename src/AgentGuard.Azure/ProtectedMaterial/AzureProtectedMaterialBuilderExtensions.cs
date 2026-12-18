@@ -34,15 +34,22 @@ public static class AzureProtectedMaterialBuilderExtensions
     /// <param name="apiKey">API key for the Content Safety resource.</param>
     /// <param name="options">Optional configuration.</param>
     /// <param name="logger">Optional logger.</param>
+    /// <param name="limits">How many requests one analysis may make and how long an evaluation may take. Defaults when null.</param>
     /// <returns>The builder for chaining.</returns>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="endpoint"/> is not an absolute <c>https://</c> URL (<c>http://</c>
+    /// is accepted for a loopback address only), or <paramref name="apiKey"/> is blank.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when a value in <paramref name="limits"/> or <paramref name="options"/> is out of range.</exception>
     public static GuardrailPolicyBuilder BlockProtectedMaterialWithAzure(
         this GuardrailPolicyBuilder builder,
         string endpoint,
         string apiKey,
         AzureProtectedMaterialOptions? options = null,
-        ILogger<AzureProtectedMaterialClient>? logger = null)
+        ILogger<AzureProtectedMaterialClient>? logger = null,
+        AzureAnalysisLimits? limits = null)
     {
-        var client = new AzureProtectedMaterialClient(endpoint, apiKey, logger: logger);
+        var client = new AzureProtectedMaterialClient(endpoint, apiKey, logger: logger, limits: limits);
         builder.AddRule(new AzureProtectedMaterialRule(client, options));
         return builder;
     }

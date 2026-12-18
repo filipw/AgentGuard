@@ -181,6 +181,12 @@ public class InputNormalizationRuleTests
     }
 
     [Fact]
+    public void DecodeHexSequences_ShouldDecodeHex_WhenTheEscapeIsWrittenInUpperCase()
+    {
+        InputNormalizationRule.DecodeHexSequences(@"\X69\X67\X6E\X6F\X72\X65 all").Should().Be("ignore all");
+    }
+
+    [Fact]
     public void DecodeHexSequences_ShouldReturnNull_WhenNoHex()
     {
         InputNormalizationRule.DecodeHexSequences("no hex here").Should().BeNull();

@@ -17,6 +17,12 @@ public sealed class LlmTopicGuardrailOptions
     /// Optional custom system prompt override. If null, the built-in prompt template is used.
     /// Use {topics} as a placeholder for the allowed topics list.
     /// </summary>
+    /// <remarks>
+    /// A <c>{history}</c> placeholder asks for the conversation history. The history is not pasted
+    /// into the system prompt: it is sent as a separate user-role message placed before the message
+    /// under judgement, and the placeholder becomes a short note that tells the judge where the
+    /// transcript is and that it is data. A prompt without the placeholder gets no history.
+    /// </remarks>
     public string? SystemPrompt { get; init; }
 }
 
@@ -24,6 +30,11 @@ public sealed class LlmTopicGuardrailOptions
 /// Enforces topic boundaries using an LLM classifier.
 /// More accurate than keyword matching - understands semantic meaning and intent.
 /// </summary>
+/// <remarks>
+/// When the judge's provider rejects the call with its content filter, or the judge model refuses,
+/// the message is blocked: the allowed topics are an allow-list, and a rejection the sender can
+/// provoke on purpose must not be a way past it.
+/// </remarks>
 public sealed class LlmTopicGuardrailRule : LlmGuardrailRule
 {
     private readonly LlmTopicGuardrailOptions _options;
@@ -73,17 +84,12 @@ public sealed class LlmTopicGuardrailRule : LlmGuardrailRule
         """;
 
     /// <inheritdoc />
-    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context)
-    {
-        var history = FormatConversationHistory(context.Messages);
-        var prompt = _systemPrompt.Replace("{history}", history);
-        return
-        [
-            new(ChatRole.System, prompt),
-            new(ChatRole.User, context.Text)
-        ];
-    }
+    protected override IEnumerable<ChatMessage> BuildPrompt(GuardrailContext context) =>
+        BuildJudgeMessages(_systemPrompt, "{history}", context);
 
+    /// <inheritdoc />
+    protected override GuardrailResult OnJudgeRejected(GuardrailContext context, JudgeRejection rejection) =>
+        RejectedAsFinding(rejection, "it could not be placed within the allowed topics", GuardrailSeverity.Medium);
 
     /// <inheritdoc />
     protected override GuardrailResult ParseResponse(string responseText, GuardrailContext context)

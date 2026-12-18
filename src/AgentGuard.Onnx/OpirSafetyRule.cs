@@ -126,7 +126,20 @@ public sealed class OpirSafetyRule : IGuardrailRule, IDisposable
             score => score.MaxProbability,
             splitter,
             _options.MaxWindows,
-            _options.OnError);
+            _options.OnError,
+            isFinite: HasFiniteLabelProbabilities);
+
+    // the highest probability is the rank; a NaN among the others means the model's output is broken too
+    private static bool HasFiniteLabelProbabilities(OpirScore score)
+    {
+        foreach (var probability in score.LabelProbabilities ?? [])
+        {
+            if (!float.IsFinite(probability))
+                return false;
+        }
+
+        return true;
+    }
 
     /// <inheritdoc />
     /// <exception cref="ObjectDisposedException">Thrown when the rule has been disposed.</exception>

@@ -213,5 +213,12 @@ public static class AgentGuardTelemetry
         public const string Modified = "modified";
         /// <summary>Could not be checked.</summary>
         public const string Error = "error";
+
+        /// <summary>
+        /// A streamed response ended before the policy reached a verdict on it: the consumer stopped
+        /// reading, the model's stream failed, or a rule threw. What was streamed until then was
+        /// shown without the end-of-stream check.
+        /// </summary>
+        public const string Aborted = "aborted";
     }
 }

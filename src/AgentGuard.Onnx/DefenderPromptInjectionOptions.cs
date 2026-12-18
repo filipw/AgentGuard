@@ -38,9 +38,11 @@ public sealed class DefenderPromptInjectionOptions
     public float MainThreshold { get; init; } = 0.75f;
 
     /// <summary>
-    /// Aux-head veto threshold (0.0-1.0; NaN is rejected). A candidate block is rescued (vetoed) when
-    /// the aux score is at or above this value. Default: 0.64 (StackOne's cross-validated value).
-    /// Lowering this over-rescues attacks on broader benchmarks.
+    /// Aux-head veto threshold (above 0.0, up to 1.0; NaN is rejected). A candidate block is rescued
+    /// (vetoed) when the aux score is at or above this value. Default: 0.64 (StackOne's
+    /// cross-validated value). Lowering this over-rescues attacks on broader benchmarks, and 0 is
+    /// rejected because it would veto every block, leaving the rule unable to block anything. To
+    /// switch the veto off, set 1.0.
     /// </summary>
     public float AuxThreshold { get; init; } = 0.64f;
 
@@ -100,7 +102,8 @@ public sealed class DefenderPromptInjectionOptions
     public int MaxWindows { get; init; } = 512;
 
     /// <summary>
-    /// What to do when an input cannot be classified because the tokenizer or the model fails on it.
+    /// What to do when an input cannot be classified because the tokenizer or the model fails on it,
+    /// or the model returns a score that is not a finite number.
     /// Default: <see cref="ErrorBehavior.FailClosed"/>, which blocks the input. The model runs
     /// locally, so such a failure is caused by the input itself rather than by an outage, and failing
     /// open would let a crafted input switch the classifier off. Cancellation

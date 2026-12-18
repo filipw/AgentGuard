@@ -179,6 +179,25 @@ public class AgentGuardInterceptorTests
         verdict.Reason.Should().Be("agentguard:tool-result-guardrail");
     }
 
+    // a hosted MCP server's tool reports its call and result as content types of their own
+    [Fact]
+    public async Task ShouldDenyAtPostModelCall_WhenAHostedMcpToolReturnedABlockedResult()
+    {
+        var interceptor = Interceptor(g => g.GuardToolResults());
+        var message = new ChatMessage(ChatRole.Assistant,
+        [
+            new McpServerToolCallContent("c1", "read_email", "mail"),
+            new McpServerToolResultContent("c1") { Outputs = [new TextContent(HijackedResult)] },
+            new TextContent("Here is your inbox."),
+        ]);
+
+        var verdict = await interceptor.InterceptAsync(
+            ModelResponse(content: new JsonArray(HookMessages.WriteMessage(message))), default);
+
+        verdict.Decision.Should().Be(Decision.Deny);
+        verdict.Reason.Should().Be("agentguard:tool-result-guardrail");
+    }
+
     [Fact]
     public async Task ShouldAllowAtPostModelCall_WhenTheServiceRanToolsThatPass()
     {
@@ -204,11 +223,22 @@ public class AgentGuardInterceptorTests
     }
 
     [Fact]
-    public async Task ShouldAllowAtPreToolCall_WhenToolCallBlockingIsStopRun()
+    // a call replayed from an approval in the run's input never passed through post_model_call
+    public async Task ShouldDenyAtPreToolCall_WhenToolCallBlockingIsStopRun_AndTheCallViolates()
     {
         var interceptor = Interceptor(g => g.GuardToolCalls(SqlOnly), o => o.ToolCallBlocking = ToolCallBlocking.StopRun);
 
         var verdict = await interceptor.InterceptAsync(_wire.PreToolCall("c1", "lookup", new JsonObject { ["query"] = "1 OR 1=1" }), default);
+
+        verdict.Decision.Should().Be(Decision.Deny);
+    }
+
+    [Fact]
+    public async Task ShouldAllowAtPreToolCall_WhenToolCallBlockingIsStopRun_AndTheCallIsOrdinary()
+    {
+        var interceptor = Interceptor(g => g.GuardToolCalls(SqlOnly), o => o.ToolCallBlocking = ToolCallBlocking.StopRun);
+
+        var verdict = await interceptor.InterceptAsync(_wire.PreToolCall("c1", "lookup", new JsonObject { ["query"] = "invoices from May" }), default);
 
         verdict.Decision.Should().Be(Decision.Allow);
     }

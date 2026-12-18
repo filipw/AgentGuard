@@ -9,17 +9,18 @@ namespace AgentGuard.RemotePii.Tests;
 
 public class RemotePiiRuleFactoryTests
 {
-    // nothing listens on the loopback discard port, so the remote call fails at once and the rule
-    // fails open to the local recognizers, which are what these tests observe
+    // nothing listens on the loopback discard port, so the remote call fails at once. The tests that
+    // observe the local recognizers ask the rule to fail open, which is not the default
     private const string UnreachableEndpoint = "http://127.0.0.1:9/detect";
 
-    private static RuleConfiguration Configuration(string? replacement = null, List<string>? countries = null) => new()
+    private static RuleConfiguration Configuration(string? replacement = null, List<string>? countries = null, bool? failOpen = true) => new()
     {
         Type = "RemotePii",
         Endpoint = UnreachableEndpoint,
         Entities = ["PERSON"],
         Replacement = replacement,
         Countries = countries,
+        FailOpen = failOpen,
     };
 
     private static async Task<GuardrailResult> EvaluateAsync(RuleConfiguration configuration, string text)
@@ -96,22 +97,21 @@ public class RemotePiiRuleFactoryTests
     }
 
     [Fact]
-    public async Task ShouldReportAnError_WhenTheRemoteDetectorCannotBeReached()
+    public async Task ShouldReportAnError_WhenTheRemoteDetectorCannotBeReachedAndFailOpenIsOn()
     {
-        var result = await EvaluateAsync(Configuration(), "email john@example.com today");
+        var result = await EvaluateAsync(Configuration(failOpen: true), "email john@example.com today");
 
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeFalse();
         result.ModifiedText.Should().Be("email <EMAIL_ADDRESS> today");
     }
 
-    [Fact]
-    public async Task ShouldBlockWithAnError_WhenTheRemoteDetectorCannotBeReachedAndFailOpenIsOff()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task ShouldBlockWithAnError_WhenTheRemoteDetectorCannotBeReachedAndFailOpenIsOffOrNotSet(bool? failOpen)
     {
-        var configuration = Configuration();
-        configuration.FailOpen = false;
-
-        var result = await EvaluateAsync(configuration, "email john@example.com today");
+        var result = await EvaluateAsync(Configuration(failOpen: failOpen), "email john@example.com today");
 
         result.IsError.Should().BeTrue();
         result.IsBlocked.Should().BeTrue();

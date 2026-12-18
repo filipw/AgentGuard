@@ -112,6 +112,14 @@ public sealed record ContentSafetyResult
     /// into a <see cref="GuardrailResult.Error"/> so <see cref="ContentSafetyOptions.OnError"/> decides.
     /// </summary>
     public bool IsError { get; init; }
+
+    /// <summary>
+    /// True when the text was not analyzed because it is longer than the classifier is set to
+    /// analyze. Its length is the sender's choice, so this is not an outage to fail open on:
+    /// <see cref="ContentSafetyRule"/> blocks such text whatever
+    /// <see cref="ContentSafetyOptions.OnError"/> says.
+    /// </summary>
+    public bool InputTooLong { get; init; }
 }
 
 /// <summary>
@@ -146,8 +154,29 @@ public interface IContentSafetyClassifier
 /// Blocks content a classifier scores above <see cref="ContentSafetyOptions.MaxAllowedSeverity"/>,
 /// or that matches a configured server-side blocklist. Order 50, both phases.
 /// </summary>
+/// <remarks>
+/// <see cref="GuardrailResult.Reason"/> never quotes the content: a category block names the
+/// category and severity, a blocklist block says only that a blocklist matched. Which blocklist,
+/// and which of its items, is in <see cref="GuardrailResult.Metadata"/>.
+/// </remarks>
 public sealed class ContentSafetyRule : IGuardrailRule
 {
+    /// <summary>Metadata key set to <c>true</c> when the text was blocked for being longer than the classifier analyzes.</summary>
+    public const string InputTooLongKey = "inputTooLong";
+
+    /// <summary>Metadata key for the name of the blocklist that matched - configuration, not content.</summary>
+    public const string BlocklistNameKey = "blocklistName";
+
+    /// <summary>
+    /// Metadata key for the blocklist item that matched. The item is a term found in the text
+    /// that was checked, so treat it as sensitive: it belongs in logs, spans and ledgers only when
+    /// <c>AgentGuardTelemetry.EnableSensitiveData</c> is on, and never in what the caller is shown.
+    /// </summary>
+    public const string BlocklistItemTextKey = "blocklistItemText";
+
+    /// <summary>Metadata key for the number of blocklist matches.</summary>
+    public const string TotalMatchesKey = "totalMatches";
+
     private readonly ContentSafetyOptions _options;
     private readonly IContentSafetyClassifier? _classifier;
 
@@ -183,6 +212,17 @@ public sealed class ContentSafetyRule : IGuardrailRule
 
         var result = await _classifier.AnalyzeWithOptionsAsync(context.Text, _options, cancellationToken);
 
+        if (result.InputTooLong)
+        {
+            return new GuardrailResult
+            {
+                IsBlocked = true,
+                Reason = "The text is longer than the content safety classifier is set to analyze.",
+                Severity = GuardrailSeverity.Medium,
+                Metadata = new Dictionary<string, object> { [InputTooLongKey] = true }
+            };
+        }
+
         if (result.IsError)
         {
             return GuardrailResult.Error(Name, _options.OnError, "the content safety classifier reported a failure");
@@ -195,13 +235,15 @@ public sealed class ContentSafetyRule : IGuardrailRule
             return new GuardrailResult
             {
                 IsBlocked = true,
-                Reason = $"Content matched blocklist '{match.BlocklistName}': {match.BlocklistItemText}.",
+                // the matched item is a piece of the text, and a reason is shown to the caller,
+                // logged and recorded: it stays in metadata, with the name of the list
+                Reason = "Content matched a configured blocklist.",
                 Severity = GuardrailSeverity.High,
                 Metadata = new Dictionary<string, object>
                 {
-                    ["blocklistName"] = match.BlocklistName,
-                    ["blocklistItemText"] = match.BlocklistItemText,
-                    ["totalMatches"] = result.BlocklistMatches.Count
+                    [BlocklistNameKey] = match.BlocklistName,
+                    [BlocklistItemTextKey] = match.BlocklistItemText,
+                    [TotalMatchesKey] = result.BlocklistMatches.Count
                 }
             };
         }

@@ -1,4 +1,5 @@
 using AgentGuard.Core.Abstractions;
+using AgentGuard.Core.Builders;
 using AgentGuard.Core.Guardrails;
 using AgentGuard.Hosting;
 using FluentAssertions;
@@ -125,6 +126,37 @@ public class ConfigurationEmptyPolicyTests
         provider.GetRequiredService<IAgentGuardFactory>();
 
         logs.Warnings.Should().ContainSingle();
+    }
+
+    // policies configured in code are said out loud the same way: registering only named policies
+    // leaves the default, which the injected GuardrailPipeline enforces, without rules
+    [Fact]
+    public void ShouldWarnAboutTheDefaultPolicy_WhenOnlyNamedPoliciesAreConfiguredInCode()
+    {
+        var logs = new CapturingLoggerProvider();
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.AddProvider(logs).SetMinimumLevel(LogLevel.Trace));
+        services.AddAgentGuard(options => options.AddPolicy("strict", policy => policy.BlockPromptInjection()));
+        var provider = services.BuildServiceProvider();
+
+        provider.GetRequiredService<GuardrailPipeline>();
+
+        logs.Warnings.Should().ContainSingle()
+            .Which.Should().Contain("default policy").And.Contain("no rules").And.Contain("AgentGuardOptions.DefaultPolicy");
+    }
+
+    [Fact]
+    public void ShouldNotWarn_WhenTheDefaultPolicyConfiguredInCodeHasRules()
+    {
+        var logs = new CapturingLoggerProvider();
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.AddProvider(logs).SetMinimumLevel(LogLevel.Trace));
+        services.AddAgentGuard(options => options.DefaultPolicy(policy => policy.BlockPromptInjection()));
+        var provider = services.BuildServiceProvider();
+
+        provider.GetRequiredService<GuardrailPipeline>();
+
+        logs.Warnings.Should().BeEmpty();
     }
 
     [Fact]

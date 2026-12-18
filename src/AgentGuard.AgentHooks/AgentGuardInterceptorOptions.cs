@@ -21,7 +21,10 @@ public enum ToolCallBlocking
 
     /// <summary>
     /// The tool calls a model response asks for are checked at <c>post_model_call</c>, before any of
-    /// them runs. A block ends the run.
+    /// them runs. A block ends the run. Each call is still checked at <c>pre_tool_call</c> as well: a
+    /// call that did not come from a model response (one replayed from an approval in the run's input)
+    /// passes through that point alone, and a violation there fails the call with
+    /// <see cref="AgentGuardInterceptorOptions.BlockedToolCallMessage"/>.
     /// </summary>
     StopRun = 1
 }

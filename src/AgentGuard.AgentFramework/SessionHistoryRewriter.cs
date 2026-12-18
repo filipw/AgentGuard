@@ -95,11 +95,42 @@ internal static class SessionHistoryRewriter
     private static InMemoryChatHistoryProvider? LocalHistory(AIAgent agent, AgentSession session, string? conversationId)
     {
         // a server-side conversation keeps its history where this middleware can't reach it
-        if (!string.IsNullOrEmpty(conversationId) || session is ChatClientAgentSession { ConversationId.Length: > 0 })
+        if (IsServerSide(conversationId) || IsServerSide((session as ChatClientAgentSession)?.ConversationId))
             return null;
 
         return agent.GetService<InMemoryChatHistoryProvider>();
     }
+
+    // The id the Agent Framework puts on the response and the session when
+    // ChatClientAgentOptions.RequirePerServiceCallChatHistoryPersistence is on. It marks history the
+    // agent keeps itself, saved after each model call instead of once per run, and names no
+    // conversation on a server. The framework's constant is internal
+    // (PerServiceCallChatHistoryPersistingChatClient.LocalHistoryConversationId).
+    internal const string LocalHistoryConversationId = "_agent_local_chat_history";
+
+    private static bool IsServerSide(string? conversationId) =>
+        !string.IsNullOrEmpty(conversationId) && !string.Equals(conversationId, LocalHistoryConversationId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// What stands in the session's history for a response the policy could not finish judging.
+    /// </summary>
+    public const string UnverifiedResponsePlaceholder = "[response withheld: the guardrail check did not complete]";
+
+    /// <summary>
+    /// Takes a saved response back out of the session's history when the output check ended without
+    /// a verdict - a rule threw, the caller cancelled or stopped reading. The agent saves a response
+    /// before this middleware sees it, and an answer nobody judged must not be read back to the model
+    /// on the next turn.
+    /// </summary>
+    public static void WithholdSavedResponse(
+        AIAgent agent,
+        AgentSession? session,
+        string? conversationId,
+        IReadOnlyList<ChatMessage> saved,
+        bool matchByReference) =>
+        ReplaceSavedResponse(
+            agent, session, conversationId, saved,
+            [new ChatMessage(ChatRole.Assistant, UnverifiedResponsePlaceholder)], matchByReference);
 
     // how many messages at the end of the history the request starts with
     private static int Overlap(List<ChatMessage> history, IReadOnlyList<ChatMessage> request)

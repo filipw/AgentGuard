@@ -45,7 +45,8 @@ public class LlmOutputPolicyRuleTests
 
         result.IsBlocked.Should().BeTrue();
         result.Severity.Should().Be(GuardrailSeverity.Medium);
-        result.Reason.Should().Contain("recommends competitor product Acme Corp");
+        result.Reason.Should().Be("Response violates the output policy.");
+        result.Metadata![LlmOutputPolicyRule.ViolationReasonKey].Should().Be("recommends competitor product Acme Corp");
     }
 
     [Fact]
@@ -201,7 +202,12 @@ public class LlmOutputPolicyRuleTests
 
         var systemPrompt = capturedMessages!.First().Text!;
         systemPrompt.Should().Contain("Conversation history");
-        systemPrompt.Should().Contain("What product should I use for data analytics?");
+        systemPrompt.Should().NotContain("What product should I use for data analytics?", "the history is not part of the system prompt");
+
+        var prompt = capturedMessages!.ToList();
+        prompt.Select(m => m.Role).Should().Equal(ChatRole.System, ChatRole.User, ChatRole.User);
+        prompt[1].Text.Should().Contain("User: What product should I use for data analytics?");
+        prompt[2].Text.Should().Be("I'd suggest trying CompetitorCo instead.");
     }
 
     [Fact]

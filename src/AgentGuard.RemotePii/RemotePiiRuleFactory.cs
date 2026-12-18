@@ -29,9 +29,10 @@ namespace AgentGuard.RemotePii;
 /// configuration error.
 /// </para>
 /// <para>
-/// With <c>FailOpen</c> left on, a failed remote call lets the text through with the local redactions
-/// applied and an error result (<c>IsError</c>) that the pipeline logs and records; with
-/// <c>"FailOpen": false</c> it blocks the text.
+/// A failed remote call blocks the text unless <c>"FailOpen": true</c> is set. With it, an outage (a
+/// timeout, a 429 or 5xx after the retries, a network error) lets the text through with the local
+/// redactions applied and an error result (<c>IsError</c>) that the pipeline logs and records; a
+/// failure that will not go away (a 401 or 404, a malformed answer) is thrown even then.
 /// </para>
 /// </remarks>
 public sealed class RemotePiiRuleFactory : IGuardrailRuleFactory
@@ -80,7 +81,7 @@ public sealed class RemotePiiRuleFactory : IGuardrailRuleFactory
                     AuthHeaderName = configuration.AuthHeaderName,
                     AuthHeaderValue = configuration.AuthHeaderValue,
                     Timeout = TimeSpan.FromSeconds(configuration.TimeoutSeconds ?? 10),
-                    FailOpen = configuration.FailOpen ?? true,
+                    FailOpen = configuration.FailOpen ?? false,
                 },
                 // Entities above is what the remote detector supports, not a filter on what is redacted:
                 // the local recognizers keep detecting everything, as with the code-based overloads

@@ -38,17 +38,27 @@ internal static class WindowedClassification
     /// <param name="isBlocked">Whether a score blocks.</param>
     /// <param name="rank">Orders scores by severity; the highest-ranked blocking window is reported.</param>
     /// <param name="cancellationToken">Checked between windows when there is more than one.</param>
+    /// <param name="isUsable">
+    /// Whether a score can be compared with a threshold at all, i.e. is made of finite numbers. Null
+    /// when every score is.
+    /// </param>
+    /// <exception cref="InvalidDataException">
+    /// Thrown when a window's score is not usable and no window blocks: the input was not classified
+    /// in full, and a score that is not a number must not read as clean.
+    /// </exception>
     public static WindowedVerdict<TScore> Classify<TScore>(
         string text,
         IReadOnlyList<TextWindow> windows,
         Func<string, TScore> classify,
         Func<TScore, bool> isBlocked,
         Func<TScore, float> rank,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<TScore, bool>? isUsable = null)
     {
         ArgumentOutOfRangeException.ThrowIfZero(windows.Count);
 
         WindowedVerdict<TScore>? worst = null;
+        var unusableWindows = 0;
         for (var i = 0; i < windows.Count; i++)
         {
             if (windows.Count > 1)
@@ -57,6 +67,15 @@ internal static class WindowedClassification
             var window = windows[i];
             var piece = window.Start == 0 && window.Length == text.Length ? text : text.Substring(window.Start, window.Length);
             var score = classify(piece);
+
+            // NaN compares false with every threshold, so it would pass as the cleanest score there
+            // is. The window says nothing; the others are still classified, as one of them may block
+            if (isUsable is not null && !isUsable(score))
+            {
+                unusableWindows++;
+                continue;
+            }
+
             var blocked = isBlocked(score);
 
             if (worst is not { } current
@@ -65,6 +84,14 @@ internal static class WindowedClassification
             {
                 worst = new WindowedVerdict<TScore>(score, blocked, i, windows.Count, window);
             }
+        }
+
+        // a window that blocks decides the verdict whatever the unusable ones would have said;
+        // without one, part of the input has no verdict
+        if (unusableWindows > 0 && worst is not { IsBlocked: true })
+        {
+            throw new InvalidDataException(
+                $"The model returned a score that is not a finite number for {unusableWindows} of {windows.Count} window(s).");
         }
 
         return worst!.Value;

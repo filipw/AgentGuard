@@ -1,4 +1,5 @@
 using System.Text.Encodings.Web;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentGuard.Core.Rules.ToolCall;
@@ -305,25 +306,56 @@ public static class GuardrailChatContent
         return updates;
     }
 
+    /// <summary>The tool name a code interpreter result is checked under.</summary>
+    public const string CodeInterpreterToolName = "code_interpreter";
+
+    /// <summary>The tool name a web search result is checked under.</summary>
+    public const string WebSearchToolName = "web_search";
+
     /// <summary>
-    /// Extracts the function calls in <paramref name="contents"/> as <see cref="AgentToolCall"/>s for
-    /// <see cref="ToolCallGuardrailRule"/>.
+    /// Extracts the tool calls in <paramref name="contents"/> as <see cref="AgentToolCall"/>s for
+    /// <see cref="ToolCallGuardrailRule"/>: function calls, calls to the tools of a hosted MCP server,
+    /// and the call inside a tool approval request or an approved approval response.
     /// </summary>
+    /// <remarks>
+    /// The service's own code interpreter and web search are left out: what they are given is code and
+    /// search terms by design, which the injection patterns for tool arguments would only misread.
+    /// Their results are extracted by <see cref="ExtractToolResults"/> like any other.
+    /// </remarks>
     /// <param name="contents">Content items from one or more messages or streaming updates.</param>
     /// <returns>The tool calls, in order.</returns>
     public static List<AgentToolCall> ExtractToolCalls(IEnumerable<AIContent> contents)
     {
         ArgumentNullException.ThrowIfNull(contents);
 
-        return contents.OfType<FunctionCallContent>()
-            .Select(call => ToToolCall(call.Name ?? "", call.Arguments))
-            .ToList();
+        var calls = new List<AgentToolCall>();
+        foreach (var content in contents)
+        {
+            if (ToToolCall(content) is { } call)
+                calls.Add(call);
+        }
+
+        return calls;
     }
 
+    private static AgentToolCall? ToToolCall(AIContent? content) => content switch
+    {
+        FunctionCallContent call => ToToolCall(call.Name ?? "", call.Arguments),
+        McpServerToolCallContent call => ToToolCall(call.Name ?? "", call.Arguments),
+
+        // the call the user is asked to approve, or has approved: the only point a call the service
+        // runs itself can be checked before it runs
+        ToolApprovalRequestContent request => ToToolCall(request.ToolCall),
+        ToolApprovalResponseContent { Approved: true } response => ToToolCall(response.ToolCall),
+        _ => null,
+    };
+
     /// <summary>
-    /// Extracts the function results in <paramref name="contents"/> as <see cref="ToolResultEntry"/>s for
-    /// <see cref="ToolResultGuardrailRule"/>. Each result is named after the call it answers (matched by
-    /// call id among the same contents), so per-tool risk profiles apply; empty results are skipped.
+    /// Extracts the tool results in <paramref name="contents"/> as <see cref="ToolResultEntry"/>s for
+    /// <see cref="ToolResultGuardrailRule"/>: function results and the results of the tools a service
+    /// runs itself (hosted MCP servers, code interpreter, web search). Each result is named after the
+    /// call it answers (matched by call id among the same contents), so per-tool risk profiles apply;
+    /// empty results are skipped.
     /// </summary>
     /// <param name="contents">Content items from one or more messages or streaming updates.</param>
     /// <returns>The tool results, in order.</returns>
@@ -332,32 +364,211 @@ public static class GuardrailChatContent
         ArgumentNullException.ThrowIfNull(contents);
 
         var items = contents as IReadOnlyCollection<AIContent> ?? contents.ToList();
-
-        var toolNames = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var call in items.OfType<FunctionCallContent>())
-        {
-            if (!string.IsNullOrEmpty(call.CallId) && !string.IsNullOrEmpty(call.Name))
-                toolNames[call.CallId] = call.Name;
-        }
+        var toolNames = ToolNamesByCallId(items);
 
         var results = new List<ToolResultEntry>();
-        foreach (var result in items.OfType<FunctionResultContent>())
+        foreach (var item in items)
         {
-            var content = ToText(result.Result);
+            var content = ToolResultText(item);
             if (string.IsNullOrEmpty(content))
                 continue;
 
-            results.Add(new ToolResultEntry
-            {
-                ToolName = result.CallId is not null && toolNames.TryGetValue(result.CallId, out var name)
-                    ? name
-                    : result.CallId ?? "unknown",
-                Content = content
-            });
+            results.Add(new ToolResultEntry { ToolName = ToolNameOf(item, toolNames), Content = content });
         }
 
         return results;
     }
+
+    /// <summary>The name of each tool call in <paramref name="contents"/>, by call id.</summary>
+    internal static Dictionary<string, string> ToolNamesByCallId(IEnumerable<AIContent> contents)
+    {
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var content in contents)
+        {
+            var (callId, name) = content switch
+            {
+                FunctionCallContent call => (call.CallId, call.Name),
+                McpServerToolCallContent call => (call.CallId, call.Name),
+                _ => (null, null),
+            };
+
+            if (!string.IsNullOrEmpty(callId) && !string.IsNullOrEmpty(name))
+                names[callId] = name;
+        }
+
+        return names;
+    }
+
+    /// <summary>
+    /// The name of the tool a result came from: the call it answers when that is among
+    /// <paramref name="toolNames"/>, the fixed name of a built-in tool, otherwise the call id.
+    /// </summary>
+    internal static string ToolNameOf(AIContent result, Dictionary<string, string> toolNames)
+    {
+        switch (result)
+        {
+            case CodeInterpreterToolResultContent:
+                return CodeInterpreterToolName;
+            case WebSearchToolResultContent:
+                return WebSearchToolName;
+        }
+
+        var callId = (result as ToolResultContent)?.CallId;
+        return callId is not null && toolNames.TryGetValue(callId, out var name) ? name : callId ?? "unknown";
+    }
+
+    /// <summary>
+    /// The text of a tool result, for the rules to read; <c>null</c> when <paramref name="content"/>
+    /// is not a tool result.
+    /// </summary>
+    internal static string? ToolResultText(AIContent content) => content switch
+    {
+        FunctionResultContent result => ToText(result.Result),
+        McpServerToolResultContent result => OutputText(result.Outputs),
+        CodeInterpreterToolResultContent result => OutputText(result.Outputs),
+        WebSearchToolResultContent result => OutputText(result.Outputs),
+        _ => null,
+    };
+
+    /// <summary>
+    /// A copy of a tool result holding <paramref name="text"/> in place of what the tool returned, or
+    /// <c>null</c> when <paramref name="content"/> is not a tool result. The raw provider
+    /// representation is not carried over - it still holds the original.
+    /// </summary>
+    internal static AIContent? WithToolResultText(AIContent content, string text) => content switch
+    {
+        FunctionResultContent result => new FunctionResultContent(result.CallId, text) { AdditionalProperties = result.AdditionalProperties },
+        McpServerToolResultContent result => new McpServerToolResultContent(result.CallId) { Outputs = [new TextContent(text)], AdditionalProperties = result.AdditionalProperties },
+        CodeInterpreterToolResultContent result => new CodeInterpreterToolResultContent(result.CallId) { Outputs = [new TextContent(text)], AdditionalProperties = result.AdditionalProperties },
+        WebSearchToolResultContent result => new WebSearchToolResultContent(result.CallId) { Outputs = [new TextContent(text)], AdditionalProperties = result.AdditionalProperties },
+        _ => null,
+    };
+
+    // what a model reads of the output items of a hosted tool: their text, the addresses and titles of
+    // the pages a search found, the text of a text attachment, an error message. Files and binary
+    // data have no text to read.
+    private static string OutputText(IList<AIContent>? outputs)
+    {
+        if (outputs is not { Count: > 0 })
+            return "";
+
+        var parts = new List<string>(outputs.Count);
+        foreach (var output in outputs)
+        {
+            var text = output switch
+            {
+                TextContent item => item.Text,
+                TextReasoningContent item => item.Text,
+                ErrorContent item => item.Message,
+                UriContent item => WithTitle(item, item.Uri.ToString()),
+                DataContent item when IsTextMediaType(item.MediaType) => WithTitle(item, DecodeText(item)),
+                _ => null,
+            };
+
+            if (!string.IsNullOrEmpty(text))
+                parts.Add(text);
+        }
+
+        return string.Join("\n", parts);
+    }
+
+    // a search result's page title is text the model reads, and whoever owns the page wrote it
+    private static string WithTitle(AIContent item, string text) =>
+        item.AdditionalProperties?.TryGetValue("title", out var title) == true && title is string { Length: > 0 } titleText
+            ? titleText + "\n" + text
+            : text;
+
+    /// <summary>What replaces a text attachment the policy rejected.</summary>
+    public const string RemovedAttachmentPlaceholder = "[attachment removed by guardrail policy]";
+
+    /// <summary>
+    /// The text a request message carries outside its <see cref="ChatMessage.Text"/>, which a model
+    /// reads all the same: a text attachment, reasoning text, the arguments of a tool call, an error
+    /// message. <c>null</c> when <paramref name="content"/> is none of these.
+    /// </summary>
+    internal static string? AttachedText(AIContent content) => content switch
+    {
+        DataContent data when IsTextMediaType(data.MediaType) => DecodeText(data),
+        TextReasoningContent reasoning => reasoning.Text,
+        FunctionCallContent call => ArgumentsText(call.Arguments),
+        McpServerToolCallContent call => ArgumentsText(call.Arguments),
+        ErrorContent error => error.Message,
+        _ => null,
+    };
+
+    /// <summary>
+    /// A copy of <paramref name="content"/> with its attached text taken out, for a text the policy
+    /// rejected. A tool call keeps its id and name, so the result that answers it still has a call.
+    /// </summary>
+    internal static AIContent? WithoutAttachedText(AIContent content) => content switch
+    {
+        DataContent => new TextContent(RemovedAttachmentPlaceholder),
+        TextReasoningContent reasoning => new TextReasoningContent("") { ProtectedData = reasoning.ProtectedData, AdditionalProperties = reasoning.AdditionalProperties },
+        FunctionCallContent call => new FunctionCallContent(call.CallId, call.Name, new Dictionary<string, object?>()) { AdditionalProperties = call.AdditionalProperties },
+        McpServerToolCallContent call => new McpServerToolCallContent(call.CallId, call.Name, call.ServerName) { Arguments = new Dictionary<string, object?>(), AdditionalProperties = call.AdditionalProperties },
+        ErrorContent error => new ErrorContent(RemovedAttachmentPlaceholder) { ErrorCode = error.ErrorCode, AdditionalProperties = error.AdditionalProperties },
+        _ => null,
+    };
+
+    /// <summary>
+    /// A copy of <paramref name="content"/> holding <paramref name="text"/> as its attached text, for a
+    /// text a rule rewrote; <c>null</c> for content that is not rewritten (the arguments of a tool
+    /// call are structured values, and a rewritten text cannot be put back into them).
+    /// </summary>
+    internal static AIContent? WithAttachedText(AIContent content, string text) => content switch
+    {
+        DataContent data => new DataContent(Encoding.UTF8.GetBytes(text), data.MediaType) { Name = data.Name, AdditionalProperties = data.AdditionalProperties },
+        TextReasoningContent reasoning => new TextReasoningContent(text) { ProtectedData = reasoning.ProtectedData, AdditionalProperties = reasoning.AdditionalProperties },
+        ErrorContent error => new ErrorContent(text) { ErrorCode = error.ErrorCode, AdditionalProperties = error.AdditionalProperties },
+        _ => null,
+    };
+
+    // the argument values, one per line. A name is added only when it is not an ordinary parameter
+    // name: a tool's schema fixes the names of a real call, so anything else is text someone wrote
+    private static string ArgumentsText(IDictionary<string, object?>? arguments)
+    {
+        if (arguments is not { Count: > 0 })
+            return "";
+
+        var lines = new List<string>(arguments.Count);
+        foreach (var (name, value) in arguments)
+        {
+            if (!IsParameterName(name))
+                lines.Add(name);
+
+            var text = ToText(value);
+            if (!string.IsNullOrWhiteSpace(text))
+                lines.Add(text);
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    private static bool IsParameterName(string name)
+    {
+        if (name.Length is 0 or > 64)
+            return false;
+
+        foreach (var c in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.'))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether a media type is one whose bytes are text a model reads.</summary>
+    internal static bool IsTextMediaType(string? mediaType) =>
+        mediaType is not null
+        && (mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+            || mediaType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)
+            || mediaType.StartsWith("application/xml", StringComparison.OrdinalIgnoreCase)
+            || mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)
+            || mediaType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The bytes of a text attachment as text; invalid UTF-8 becomes U+FFFD rather than failing.</summary>
+    internal static string DecodeText(DataContent content) => Encoding.UTF8.GetString(content.Data.Span);
 
     /// <summary>
     /// Builds an <see cref="AgentToolCall"/> from a tool name and its arguments, with each argument

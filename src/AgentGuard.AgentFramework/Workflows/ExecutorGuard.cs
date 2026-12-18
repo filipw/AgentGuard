@@ -171,7 +171,12 @@ internal sealed class ExecutorGuard
         {
             // turn and reset signals only coordinate executors; they carry no text to check
             null or TurnToken or ResetChatSignal => ValueTask.FromResult(Verdict.Passed(message)),
-            ChatMessage chatMessage => EvaluateTextAsync(chatMessage, chatMessage.Text, messageType, phase, cancellationToken),
+            // a message that is text alone is judged as that text. One that carries anything else - tool
+            // calls and results, reasoning, attachments - is guarded like a list of one, so that content
+            // is checked the way it is inside a list
+            ChatMessage chatMessage when chatMessage.Contents.All(content => content is TextContent) =>
+                EvaluateTextAsync(chatMessage, chatMessage.Text, messageType, phase, cancellationToken),
+            ChatMessage chatMessage => EvaluateMessagesAsync(chatMessage, [chatMessage], messageType, phase, cancellationToken),
             AgentResponse response => EvaluateMessagesAsync(
                 response, response.Messages as IReadOnlyList<ChatMessage> ?? [.. response.Messages], messageType, phase, cancellationToken),
             IEnumerable<ChatMessage> messages => EvaluateMessagesAsync(
@@ -215,7 +220,7 @@ internal sealed class ExecutorGuard
             if (newestInput >= 0 && messages[newestInput].Role != ChatRole.User)
             {
                 var check = await _chatGuard.EvaluateInputMessageAsync(
-                    CreateContext(messages[newestInput].Text, phase, messageType, messages), cancellationToken).ConfigureAwait(false);
+                    CreateContext(messages[newestInput].Text, phase, messageType, messages), messages, newestInput, cancellationToken).ConfigureAwait(false);
 
                 if (check.IsBlocked)
                     return Verdict.Blocked(check.BlockingResult!);
@@ -333,6 +338,7 @@ internal sealed class ExecutorGuard
 #pragma warning restore MEAI001
                 AdditionalProperties = response.AdditionalProperties
             },
+            ChatMessage when messages.Count == 1 => messages[0],
             ChatMessage[] => messages.ToArray(),
             _ when messageType.IsAssignableFrom(typeof(List<ChatMessage>)) => new List<ChatMessage>(messages),
             _ => null

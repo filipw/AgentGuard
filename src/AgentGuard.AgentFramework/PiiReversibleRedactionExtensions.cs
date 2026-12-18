@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using AgentGuard.Core.Guardrails;
+using AgentGuard.Pii;
 using TasmanianDevil;
 using TasmanianDevil.Anonymizer;
 using TasmanianDevil.Anonymizer.Operators;
@@ -31,7 +32,8 @@ namespace AgentGuard.AgentFramework;
 /// run's tool results and, when the run has an <see cref="AgentSession"/>, those of earlier turns of the same
 /// session, which its chat history replays to the model. The session keeps them in its
 /// <see cref="AgentSession.StateBag"/> under <c>AgentGuard.PiiReversibleRedaction.Tokens</c>: the ciphertext
-/// tokens only, never the values, and the most recent 4,096, so they survive the session being serialized.
+/// tokens and the entity type each stands for, never the values, and the most recent 4,096, so they survive the
+/// session being serialized.
 /// Without a session only the current run's tokens are restored; a caller that sends the whole transcript with
 /// each request has it encrypted anew each time. A token from anywhere else - another session, a log, text a
 /// user pasted or a tool returned - is left as it is, even when it was encrypted with the same key, and so is a
@@ -218,7 +220,7 @@ public static class PiiReversibleRedactionExtensions
         CancellationToken ct)
     {
         List<ChatMessage>? rewritten = null;
-        var tokens = new Dictionary<string, string>(StringComparer.Ordinal);
+        var tokens = new Dictionary<string, PiiToken>(StringComparer.Ordinal);
 
         for (var i = 0; i < messages.Count; i++)
         {
@@ -239,20 +241,21 @@ public static class PiiReversibleRedactionExtensions
         // the session's history can bring back tokens minted in its earlier turns
         var recorded = PiiTokenRegistry.Read(session);
         if (session is not null && tokens.Count > 0)
-            PiiTokenRegistry.Record(session, tokens.Keys);
+            PiiTokenRegistry.Record(session, tokens);
 
         return (rewritten ?? messages, new PiiTokenRestorer(keyBytes, tokens, recorded));
     }
 
-    // maps each distinct ciphertext token back to its decrypted original value.
-    internal static void AddTokens(Dictionary<string, string> tokens, IReadOnlyList<OperatorResult> items, byte[] keyBytes)
+    // maps each distinct ciphertext token back to its entity type and its decrypted original value.
+    internal static void AddTokens(Dictionary<string, PiiToken> tokens, IReadOnlyList<OperatorResult> items, byte[] keyBytes)
     {
         foreach (var item in items)
         {
             if (!string.Equals(item.Operator, EncryptOperatorName, StringComparison.Ordinal))
                 continue;
+            // a token is sealed to the entity type it was minted for, which is what reads it back
             if (!tokens.ContainsKey(item.Text))
-                tokens[item.Text] = AesCipher.Decrypt(keyBytes, item.Text);
+                tokens[item.Text] = new PiiToken(item.EntityType, AesCipher.Decrypt(keyBytes, item.Text, item.EntityType));
         }
     }
 
@@ -264,21 +267,6 @@ public static class PiiReversibleRedactionExtensions
             ["DEFAULT"] = new(EncryptOperatorName, new Dictionary<string, object> { [OperatorParams.Key] = key }),
         };
 
-        if (source is null)
-            return new PiiOptions { Operators = encrypt };
-
-        return new PiiOptions
-        {
-            Entities = source.Entities,
-            Countries = source.Countries,
-            Language = source.Language,
-            ScoreThreshold = source.ScoreThreshold,
-            ContextMatchingMode = source.ContextMatchingMode,
-            AllowList = source.AllowList,
-            AllowListMatch = source.AllowListMatch,
-            ConflictResolution = source.ConflictResolution,
-            MergeEntitiesWithSpaces = source.MergeEntitiesWithSpaces,
-            Operators = encrypt,
-        };
+        return PiiOptionsCopy.WithOperators(source ?? new PiiOptions(), encrypt);
     }
 }

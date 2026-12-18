@@ -85,7 +85,7 @@ Each AgentGuard deny carries `rule:<rule>` and `severity:<severity>` result labe
 `ToolCallBlocking` decides where the tool-call rules check a tool the host runs:
 
 - `ContinueWithToolError` (the default) - each call is checked at `pre_tool_call`. A blocked call never runs, the model receives `BlockedToolCallMessage` as the call's error, and the loop continues, so the model can answer without the tool or try something else.
-- `StopRun` - the calls a model response asks for are checked together at `post_model_call`, before any of them runs, and a block ends the run.
+- `StopRun` - the calls a model response asks for are checked together at `post_model_call`, before any of them runs, and a block ends the run. Each call is checked again at `pre_tool_call`, since not every call comes from a model response: a call replayed from an approval in the run's input reaches the tool through that point alone. A violation found there fails that call with the tool-error message.
 
 Tools the model service runs itself (hosted tools) are checked at `post_model_call` in either mode. They have run by then and the model has used their results, so a block ends the run, and a rewrite of their results isn't applied.
 
@@ -157,6 +157,6 @@ Each interception point the interceptor handles is an `agentguard.hooks.<point>`
 - **Not a security boundary.** Agent-Hooks is a cooperative contract: it trusts the host process and the code the agent runs in.
 - **Buffered streaming.** Progressive streaming (`UseProgressiveStreaming()`) doesn't apply; a streamed run is released after the output verdict.
 - **Service-side history.** When the model service keeps the conversation (a `ConversationId`), it stores each turn before any verdict.
-- **Hosted tools.** Tools the service runs are checked after the model call that ran them (see above). Only function calls and results are inspected; other hosted tool content (MCP server calls, code interpreter, web search) isn't.
+- **Hosted tools.** Tools the service runs are checked after the model call that ran them (see above). Function calls and results are inspected, and so are calls to hosted MCP servers and the results of hosted MCP tools, the code interpreter and web search.
 - **Agent construction.** The factory rejects a chat client that already has a function-invocation loop and `UseProvidedChatClientAsIs`, and a run rejects a per-run `ChatClientFactory`.
 - **Configuration.** The agent is built in code; there is no `appsettings.json` or `IAgentGuardFactory` support yet.

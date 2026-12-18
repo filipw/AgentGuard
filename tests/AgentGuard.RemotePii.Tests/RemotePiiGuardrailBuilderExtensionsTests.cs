@@ -54,10 +54,10 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     public async Task EvaluateAsync_ShouldStillRedactLocalEntities_WhenRemoteClientFailsOpen()
     {
         const string text = "email john@example.com";
-        var client = new StubPiiDetectionClient(throwing: new InvalidOperationException("remote is down"));
+        var client = new StubPiiDetectionClient(throwing: new HttpRequestException("remote is down"));
 
         var policy = new GuardrailPolicyBuilder()
-            .RedactPiiWithRemote(client, new RemotePiiOptions { SupportedEntities = [PiiEntities.Person] })
+            .RedactPiiWithRemote(client, new RemotePiiOptions { SupportedEntities = [PiiEntities.Person], FailOpen = true })
             .Build();
         var rule = policy.Rules.Single();
 
@@ -67,7 +67,8 @@ public class RemotePiiGuardrailBuilderExtensionsTests
         result.ModifiedText.Should().Contain("<EMAIL_ADDRESS>");
     }
 
-    // a detector that cannot be reached must not look like text without names in it
+    // a detector that cannot be reached must not look like text without names in it. Failing open is an
+    // explicit choice, and only an outage (a transport failure, a 429 or 5xx, a timeout) is ridden out
 
     private static IGuardrailRule RemoteRule(IPiiDetectionClient client, bool failOpen = true, Action<Exception>? onError = null) =>
         new GuardrailPolicyBuilder()
@@ -83,7 +84,7 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     [Fact]
     public async Task EvaluateAsync_ShouldReportAnErrorAndKeepLocalRedactions_WhenTheRemoteDetectorFailsOpen()
     {
-        var rule = RemoteRule(new StubPiiDetectionClient(throwing: new InvalidOperationException("remote is down")));
+        var rule = RemoteRule(new StubPiiDetectionClient(throwing: new HttpRequestException("remote is down")));
 
         var result = await rule.EvaluateAsync(Context("John Smith's email is john@example.com"));
 
@@ -99,7 +100,7 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     [Fact]
     public async Task EvaluateAsync_ShouldReportAnError_WhenTheRemoteDetectorFailsOpenAndNothingElseIsFound()
     {
-        var rule = RemoteRule(new StubPiiDetectionClient(throwing: new HttpRequestException("401 (Unauthorized)")));
+        var rule = RemoteRule(new StubPiiDetectionClient(throwing: new HttpRequestException("503 (Service Unavailable)")));
 
         var result = await rule.EvaluateAsync(Context("please call John Smith"));
 
@@ -121,6 +122,35 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     }
 
     [Fact]
+    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenTheRemoteDetectorFailsAndFailOpenIsLeftAtItsDefault()
+    {
+        var rule = new GuardrailPolicyBuilder()
+            .RedactPiiWithRemote(
+                new StubPiiDetectionClient(throwing: new HttpRequestException("remote is down")),
+                new RemotePiiOptions { SupportedEntities = [PiiEntities.Person] })
+            .Build()
+            .Rules.Single();
+
+        var result = await rule.EvaluateAsync(Context("John Smith's email is john@example.com"));
+
+        result.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeTrue("an unreachable detector must not let unchecked text through unless that was asked for");
+        result.IsModified.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_ShouldThrow_WhenTheFailureIsNotAnOutageEvenWhenFailingOpen()
+    {
+        // a 401 will not go away: failing open on it would switch the detection off for good
+        var failure = new HttpRequestException("unauthorized", inner: null, HttpStatusCode.Unauthorized);
+        var rule = RemoteRule(new StubPiiDetectionClient(throwing: failure));
+
+        var act = async () => await rule.EvaluateAsync(Context("please call John Smith"));
+
+        (await act.Should().ThrowAsync<HttpRequestException>()).Which.Should().BeSameAs(failure);
+    }
+
+    [Fact]
     public async Task EvaluateAsync_ShouldNotReportAnError_WhenTheRemoteDetectorAnswers()
     {
         var rule = RemoteRule(new StubPiiDetectionClient([]));
@@ -135,7 +165,7 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     public async Task EvaluateAsync_ShouldStillCallTheConfiguredErrorCallback_WhenTheRemoteDetectorFailsOpen()
     {
         var seen = new List<Exception>();
-        var failure = new InvalidOperationException("remote is down");
+        var failure = new HttpRequestException("remote is down");
         var rule = RemoteRule(new StubPiiDetectionClient(throwing: failure), onError: seen.Add);
 
         var result = await rule.EvaluateAsync(Context("please call John Smith"));
@@ -144,21 +174,42 @@ public class RemotePiiGuardrailBuilderExtensionsTests
         seen.Should().ContainSingle().Which.Should().BeSameAs(failure);
     }
 
-    [Theory]
-    [InlineData(HttpStatusCode.Unauthorized)]
-    [InlineData(HttpStatusCode.NotFound)]
-    [InlineData(HttpStatusCode.InternalServerError)]
-    public async Task EvaluateAsync_ShouldReportAnError_WhenTheEndpointAnswersWithAFailureStatus(HttpStatusCode status)
-    {
-        using var httpClient = new HttpClient(new FakeHandler("""{"error": "nope"}""", status));
-        var rule = new GuardrailPolicyBuilder()
+    private static IGuardrailRule HttpRule(HttpClient httpClient, bool failOpen) =>
+        new GuardrailPolicyBuilder()
             .RedactPiiWithRemote(httpClient, new RemotePiiOptions
             {
                 SupportedEntities = [PiiEntities.Person],
                 Endpoint = "https://detector.example.com/detect",
+                FailOpen = failOpen,
+                MaxRetries = 0,
             })
             .Build()
             .Rules.Single();
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task EvaluateAsync_ShouldBlockWithAnError_WhenTheEndpointAnswersWithAFailureStatus(HttpStatusCode status)
+    {
+        using var httpClient = new HttpClient(new FakeHandler("""{"error": "nope"}""", status));
+        var rule = HttpRule(httpClient, failOpen: false);
+
+        var result = await rule.EvaluateAsync(Context("please call John Smith"));
+
+        result.IsError.Should().BeTrue();
+        result.IsBlocked.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task EvaluateAsync_ShouldReportAnError_WhenTheEndpointIsOverloadedAndTheRuleFailsOpen(HttpStatusCode status)
+    {
+        using var httpClient = new HttpClient(new FakeHandler("""{"error": "nope"}""", status));
+        var rule = HttpRule(httpClient, failOpen: true);
 
         var result = await rule.EvaluateAsync(Context("please call John Smith"));
 
@@ -166,14 +217,46 @@ public class RemotePiiGuardrailBuilderExtensionsTests
         result.IsBlocked.Should().BeFalse();
     }
 
-    [Fact]
-    public async Task EvaluateAsync_ShouldReportAnError_WhenTheRemoteDetectorTimesOut()
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task EvaluateAsync_ShouldThrow_WhenTheEndpointRejectsTheRequestAndTheRuleFailsOpen(HttpStatusCode status)
+    {
+        using var httpClient = new HttpClient(new FakeHandler("""{"error": "nope"}""", status));
+        var rule = HttpRule(httpClient, failOpen: true);
+
+        var act = async () => await rule.EvaluateAsync(Context("please call John Smith"));
+
+        (await act.Should().ThrowAsync<RemotePiiException>()).Which.StatusCode.Should().Be(status);
+    }
+
+    [Theory]
+    [InlineData("""{ "entities": [ { "type": "PERSON", "start": 12, "end": 22 } ] }""")]
+    [InlineData("""{ "entities": [ { "type": "PERSON", "start": 12, "end": 400, "score": 0.9 } ] }""")]
+    [InlineData("not json")]
+    public async Task EvaluateAsync_ShouldNeverPassAMalformedAnswer(string body)
+    {
+        using var httpClient = new HttpClient(new FakeHandler(body));
+
+        var blocked = await HttpRule(httpClient, failOpen: false).EvaluateAsync(Context("please call John Smith"));
+        var failingOpen = async () => await HttpRule(httpClient, failOpen: true).EvaluateAsync(Context("please call John Smith"));
+
+        blocked.IsError.Should().BeTrue();
+        blocked.IsBlocked.Should().BeTrue();
+        await failingOpen.Should().ThrowAsync<Exception>();
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task EvaluateAsync_ShouldReportAnError_WhenTheRemoteDetectorTimesOut(bool failOpen, bool blocked)
     {
         var rule = new GuardrailPolicyBuilder()
             .RedactPiiWithRemote(new HangingPiiDetectionClient(), new RemotePiiOptions
             {
                 SupportedEntities = [PiiEntities.Person],
                 Timeout = TimeSpan.FromMilliseconds(100),
+                FailOpen = failOpen,
             })
             .Build()
             .Rules.Single();
@@ -181,7 +264,7 @@ public class RemotePiiGuardrailBuilderExtensionsTests
         var result = await rule.EvaluateAsync(Context("please call John Smith"));
 
         result.IsError.Should().BeTrue();
-        result.IsBlocked.Should().BeFalse();
+        result.IsBlocked.Should().Be(blocked);
     }
 
     [Theory]
@@ -216,8 +299,8 @@ public class RemotePiiGuardrailBuilderExtensionsTests
     {
         var policy = new GuardrailPolicyBuilder()
             .RedactPiiWithRemote(
-                new StubPiiDetectionClient(throwing: new InvalidOperationException("remote is down")),
-                new RemotePiiOptions { SupportedEntities = [PiiEntities.Person] })
+                new StubPiiDetectionClient(throwing: new HttpRequestException("remote is down")),
+                new RemotePiiOptions { SupportedEntities = [PiiEntities.Person], FailOpen = true })
             .Build();
         var pipeline = new GuardrailPipeline(policy, Microsoft.Extensions.Logging.Abstractions.NullLogger<GuardrailPipeline>.Instance);
 
@@ -440,26 +523,70 @@ public class RemotePiiGuardrailBuilderExtensionsTests
         }
     }
 
-    // the recognizer wraps the detection client, which owns an HttpClient; disposing the rule
-    // releases both
+    // the policy disposes what it created - the recognizer, and the detection client of the endpoint
+    // and HttpClient overloads - and leaves alone what the caller handed in
 
     [Fact]
-    public void ShouldDisposeTheDetectionClient_WhenThePolicyIsDisposed()
+    public void ShouldNotDisposeTheCallersDetectionClient_WhenThePolicyIsDisposed()
     {
         var client = new TrackingDetectionClient();
         var policy = (GuardrailPolicy)new GuardrailPolicyBuilder("p")
-            .RedactPiiWithRemote(client, new RemotePiiOptions
+            .RedactPiiWithRemote(client, new RemotePiiOptions { SupportedEntities = [PiiEntities.Person] })
+            .Build();
+
+        policy.Dispose();
+
+        client.Disposed.Should().BeFalse("a client the caller created is the caller's to dispose");
+    }
+
+    [Fact]
+    public async Task ShouldNotDisposeTheCallersHttpClient_WhenThePolicyIsDisposed()
+    {
+        var handler = new TrackingHandler();
+        using var httpClient = new HttpClient(handler);
+        var policy = (GuardrailPolicy)new GuardrailPolicyBuilder("p")
+            .RedactPiiWithRemote(httpClient, new RemotePiiOptions
             {
                 Endpoint = "https://detector.example.com/detect",
                 SupportedEntities = [PiiEntities.Person],
             })
             .Build();
-
-        client.Disposed.Should().BeFalse();
+        var rule = policy.Rules.Single();
 
         policy.Dispose();
 
-        client.Disposed.Should().BeTrue();
+        handler.Disposed.Should().BeFalse();
+        using var response = await httpClient.GetAsync(new Uri("https://detector.example.com/health"));
+        response.IsSuccessStatusCode.Should().BeTrue("the HttpClient is still usable by its owner");
+
+        // the rule's own recognizer is gone, so the rule cannot pass text it no longer checks
+        var act = async () => await rule.EvaluateAsync(Context("please call John Smith"));
+        await act.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public void ShouldNotLeaveAClientBehind_WhenTheRuleIsRefused()
+    {
+        // the options are fine for the client, but the PII options name an entity nothing detects
+        var act = () => new GuardrailPolicyBuilder().RedactPiiWithRemote(
+            new RemotePiiOptions { Endpoint = "https://detector.example.com/detect", SupportedEntities = [PiiEntities.Person] },
+            new PiiOptions { Entities = ["NO_SUCH_ENTITY"] });
+
+        act.Should().Throw<ArgumentException>().WithMessage("*NO_SUCH_ENTITY*");
+    }
+
+    private sealed class TrackingHandler : HttpMessageHandler
+    {
+        public bool Disposed { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"entities": []}""") });
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class TrackingDetectionClient : IPiiDetectionClient, IDisposable

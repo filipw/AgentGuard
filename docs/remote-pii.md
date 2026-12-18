@@ -30,9 +30,9 @@ doesn't), move name/address detection **out of process** instead of skipping it.
 Both are **detectors, not redactors**: they return entity spans (type/offset/length/score), and those
 spans flow through the same local `AnonymizerEngine` as the regex/checksum entities from
 `AgentGuard.Pii`. Anonymization - including reversible encrypt/decrypt, structured JSON/CSV redaction,
-and conflict resolution against other entities - always happens locally. A remote/Azure outage means
-you lose name/address detection for that request, not the ability to redact at all (see
-[Fail-open](#fail-open-behavior) below).
+and overlap resolution against other entities - always happens locally. What a remote/Azure failure
+does to a request is yours to choose (see [Failure behavior](#failure-behavior-both-detectors) below):
+by default the text is blocked, since it was not checked for the entities you added the detector for.
 
 ## Generic remote detector
 
@@ -123,21 +123,23 @@ var gliner = new GlinerNerOptions
     ConfigPath = "/models/gliner/config.json",
 };
 
-// the model is multilingual, but a recognizer only runs for the language it is registered for, so
-// register one per language the sidecar serves (they share one pooled ONNX session)
-string[] languages = ["en", "de", "es", "fr", "it", "nl", "pt"];
-var registry = new RecognizerRegistry([.. languages.Select(language => new GlinerNerRecognizer(gliner, language))]);
-var analyzer = new AnalyzerEngine(registry, defaultScoreThreshold: 0);
+// the model is multilingual, and the recognizer is registered for every analysis language by default
+using var recognizer = new GlinerNerRecognizer(gliner);
+var analyzer = new AnalyzerEngine(new RecognizerRegistry([recognizer]), defaultScoreThreshold: 0);
 
 var app = WebApplication.Create();
 app.MapPost("/detect", (DetectRequest req) =>
 {
-    // an unserved language would silently detect nothing, so reject it instead
-    if (!languages.Contains(req.Language))
-        return Results.BadRequest($"language '{req.Language}' is not served");
-
-    var results = analyzer.Analyze(req.Text, req.Language, req.Entities);
-    return Results.Ok(new { entities = results.Select(r => new { type = r.EntityType, start = r.Start, end = r.End, score = r.Score }) });
+    try
+    {
+        var results = analyzer.Analyze(req.Text, req.Language, req.Entities);
+        return Results.Ok(new { entities = results.Select(r => new { type = r.EntityType, start = r.Start, end = r.End, score = r.Score }) });
+    }
+    catch (ArgumentException)
+    {
+        // an entity type the model does not detect is a request to fix, not "nothing found"
+        return Results.BadRequest("unsupported request");
+    }
 });
 app.Run();
 
@@ -145,14 +147,14 @@ record DetectRequest(string Text, string Language, string[] Entities);
 ```
 
 The `language` in each request is the calling rule's `PiiOptions.Language` (default `en`). A rejected
-request counts as a remote failure, so with `FailOpen = true` (the default) that request falls back
-to local-only redaction and the rule's result is marked as an error.
+request (a 4xx) is a failure that will not go away by retrying, so the rule never passes the text on
+it: it blocks, or with `FailOpen = true` throws (see [Failure behavior](#failure-behavior-both-detectors)).
 
 `samples/RemotePii` in this repo demonstrates the same idea in-process (no separate container) so you
 can see the pattern end to end without standing up a real sidecar; it falls back to a naive regex
 name-matcher when the GLiNER model isn't downloaded, so it runs out of the box.
 
-### Timeout, fail-open, and auth
+### Timeout, failure behavior, and auth
 
 ```csharp
 new RemotePiiOptions
@@ -160,14 +162,19 @@ new RemotePiiOptions
     Endpoint = endpoint,
     SupportedEntities = [PiiEntities.Person, PiiEntities.Address],
     Timeout = TimeSpan.FromSeconds(3),   // default 10 s; enforced independently of the caller's own cancellation
-    FailOpen = true,                     // default: a remote failure doesn't block; local redaction is kept and the result is an error
+    MaxRetries = 2,                      // default: a 429, 5xx or network failure is retried, honoring Retry-After
+    FailOpen = false,                    // default: a remote failure blocks the text with an error result
     AuthHeaderName = "Authorization",
     AuthHeaderValue = $"Bearer {token}",
 }
 ```
 
-Set `FailOpen = false` if losing name/address detection for a request is worse than blocking it - in
-that mode a remote failure makes `PiiRule` return a blocking error result.
+Set `FailOpen = true` only if blocking a request is worse than losing name/address detection for it
+while the detector is down: an outage then lets the text through with the local redactions applied
+and an error result. `AuthHeaderName` and `AuthHeaderValue` must be set together.
+
+The policy disposes the client it creates for the `RemotePiiOptions` overload. An `HttpClient` or an
+`IPiiDetectionClient` you pass in stays yours: disposing the policy does not dispose it.
 
 `SupportedEntities` is checked when the rule is built: names are matched ignoring case against the
 `PiiEntities` constants and the keys and values of `CategoryMap`, and an unknown name throws
@@ -214,8 +221,8 @@ var policy = new GuardrailPolicyBuilder("safe-agent")
         SupportedEntities = [PiiEntities.Person, PiiEntities.Address],
         Domain = AzurePiiDomain.Phi,               // broader clinical categories; default None
         ConfidenceThreshold = 0.7,                  // client-side post-filter
-        FailOpen = true,                            // default
-        Timeout = TimeSpan.FromSeconds(5),          // default 10 s
+        FailOpen = false,                           // default: an Azure failure blocks the text
+        Timeout = TimeSpan.FromSeconds(5),          // default 10 s, for the whole text
     })
     .Build();
 ```
@@ -244,30 +251,39 @@ Category mapping (Azure category -> canonical entity type) is built in and overr
   contains a surrogate pair (emoji, some CJK), which would silently corrupt redaction spans.
 - `loggingOptOut` defaults to `true` - a PII detector should not let Azure retain the analyzed text.
 - Targets the GA REST API version `2024-11-01` by default (`AzurePiiOptions.ApiVersion`).
-- The synchronous API accepts at most 5,120 characters per document. With `RedactPiiWithAzure()`,
-  longer text is analyzed in windows of up to 5,000 characters (500 overlap, split at whitespace where
-  possible), one call at a time, and the spans are mapped back onto the full text with duplicates from
-  the overlaps removed. Each window is its own call with its own timeout and fail-open handling, so an
-  unresponsive endpoint can cost up to one timeout per window. A failed window makes the rule's result
-  an error; the names found in the other windows are still redacted.
+- The synchronous API accepts at most 5,120 text elements per document and 5 documents per request.
+  The detector splits longer text into overlapping chunks (`MaxDocumentTextElements` 5,120,
+  `ChunkOverlapTextElements` 512, cut between grapheme clusters and at whitespace where possible),
+  sends them `MaxDocumentsPerRequest` (5) to a request, and maps the spans back onto the full text with
+  the duplicates from the overlaps removed. `Timeout` covers the analysis of one text - every chunk
+  request and retry included - so raise it for very long texts. A long text is analyzed whole or not
+  at all: when one request fails, nothing Azure found in the others is used.
+- The endpoint must be `https://` (`http://` is accepted for a loopback address only).
+- The service's answer is checked before it is used: an entity whose text does not match the text at
+  its offset, a span that cuts a surrogate pair, a missing score or a warning the detector does not
+  know is a failure, not a result. `AzurePiiException` messages hold the HTTP status and the error
+  codes, never the service's free text, which can quote the document.
 
-## Fail-open behavior (both detectors)
+## Failure behavior (both detectors)
 
-Both `RemotePiiRecognizer` and `AzurePiiRecognizer` fail open by default (`FailOpen = true`): a remote
-exception, non-success response, or timeout is caught, optionally reported via `OnError`, and yields no
-results for that request - **not** a thrown exception. The failure is not lost, though: with
-`RedactPiiWithRemote()` / `RedactPiiWithAzure()` the rule's result has `IsError` set (with the
-failure in `errorDetail`), so it is logged, counted and recorded in the ledger instead of passing for
-fully checked text. For Azure, an error the service reports for the
-document inside an otherwise successful response counts as a failure too. Local recognizers
-(regex/checksum, and GLiNER if configured) still run and still redact what they can. Cancellation of
-the caller's own token always propagates regardless of `FailOpen`, so it isn't mistaken for a remote
-failure. Set `FailOpen = false` if partial detection is unacceptable for your use case: a remote failure
-then blocks the text with an error result.
+A detector that could not analyze the text never counts as "no PII found".
 
-One gap remains upstream: the detector clients in `TasmanianDevil.Remote` and `TasmanianDevil.Azure`
-read a successful response that lacks its entity list as "no entities found", so a malformed 200 is
-not reported as a failure.
+**By default (`FailOpen = false`) a failure blocks the text.** The client first retries a transient
+failure (429, 5xx, a network error) `MaxRetries` times, waiting as `Retry-After` asks, capped by
+`MaxRetryDelay`. If the call still fails, times out, or answers with something malformed, the
+recognizer throws and `RedactPiiWithRemote()` / `RedactPiiWithAzure()` turn that into a blocking error
+result (`IsBlocked` and `IsError`, with the failure in `errorDetail`).
+
+**With `FailOpen = true` an outage is ridden out, and nothing else.** After the retries, a transient
+failure or a timeout is reported through `OnError` and the request continues with what the local
+recognizers (regex/checksum, and GLiNER if configured) found redacted. The rule's result has `IsError`
+set, so the gap is logged, counted and recorded in the ledger instead of passing for fully checked
+text. A failure that is not transient is thrown to the caller even then: a 401/403/404 or another 4xx,
+a document the service rejects, a malformed or inconsistent answer. Those do not go away, and failing
+open on them would switch the detection off for good without anyone noticing.
+
+Cancellation of the caller's own token always propagates, so it is never mistaken for a remote
+failure. Exception messages and `errorDetail` hold status and error codes, not the analyzed text.
 
 ## Hosting / configuration binding
 
@@ -283,7 +299,7 @@ builder.Services.AddAgentGuard(builder.Configuration.GetSection("AgentGuard"));
 ```
 
 `Endpoint` and `Entities` are required for both; `TimeoutSeconds` (at least 1) defaults to 10 and
-`FailOpen` to `true`. `Replacement` and `Countries` work as they do for `PiiRedaction` (default
+`FailOpen` to `false`. `Replacement` and `Countries` work as they do for `PiiRedaction` (default
 `<ENTITY_TYPE>` tags; generic + US recognizers plus the listed country packs):
 
 ```json
@@ -298,7 +314,7 @@ builder.Services.AddAgentGuard(builder.Configuration.GetSection("AgentGuard"));
           "AuthHeaderName": "X-Api-Key",
           "AuthHeaderValue": "...",
           "TimeoutSeconds": 5,
-          "FailOpen": true
+          "FailOpen": false
         },
         {
           "Type": "AzurePii",

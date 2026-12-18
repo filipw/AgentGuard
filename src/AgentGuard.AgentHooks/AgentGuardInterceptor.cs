@@ -242,9 +242,9 @@ public sealed class AgentGuardInterceptor : IInterceptor
 
     private async ValueTask<Evaluation> GuardToolCallAsync(AgentContext context, string? agentName, CancellationToken ct)
     {
-        if (_options.ToolCallBlocking != ToolCallBlocking.ContinueWithToolError)
-            return Evaluation.Allow;
-
+        // checked here in both modes. With StopRun the calls of a model response were already checked
+        // together when the response arrived, but not every call comes from one: a call replayed from
+        // an approval in the run's input reaches the tool through this point alone.
         var name = StringOf(context.Json["tool_call"]?["name"]) ?? "";
         var call = GuardrailChatContent.ToToolCall(name, ArgumentsOf(context.Json["target"]));
 
